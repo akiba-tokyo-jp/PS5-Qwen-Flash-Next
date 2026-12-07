@@ -1,6 +1,6 @@
 # Project status
 
-Status date: **2026-11-05**. This is a source/evidence baseline, not a live
+Status date: **2026-12-07**. This is a source/evidence baseline, not a live
 console-health report.
 
 ## Established results
@@ -30,7 +30,23 @@ Their settings must not replace actual latest request observations. The lock
 file describes source pins and original preparation; deployment receipts describe
 later optimized profiles.
 
-## Latest console session is unresolved
+## OpenAI-compatible server integration (2026-12-07)
+
+A standalone headless OpenAI-compatible HTTP/SSE server (`native/app/openai_server.h`,
+`native/app/qwen_api_optim.h`, `native/app/qwen_api_tail.inc` and
+`tools/build_openai_api_server.py`) was qualified on dedicated PS5 Title
+`PPSA99191` (`PS5 Qwen Flash Next`, fixed model `qwen3.8-flash-next`,
+`n_ctx = 2048`). Single-worker resident expert-cache retention with prefill
+logit cropping (Stage 1) and dual-slot `ModelCheckpoint` sequence-state prefix
+reuse (Stage 2, `2_prefix_reuse`) were adopted after demonstrating dramatic
+exact- and shared-prefix prefill/TTFT reductions with exact greedy token
+parity, plus clean in-place restart stability. Six Short-Tile shader and
+Strata `ST3` cache-wait variants (Stage 3) were benchmarked on the same HTTP
+workload and excluded because none achieved consistent net speedup over
+`2_prefix_reuse`. See [performance](performance.md) and
+[application](application.md).
+
+## Historical 2026-11-05 Strata console session record
 
 Both Strata cache-wait refinements match all 69 full-vocabulary F32 hashes,
 ordered routes, tokens and output bytes against the selected P1 reference.

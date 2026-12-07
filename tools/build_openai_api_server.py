@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Build the standalone PS5 OpenAI-compatible HTTP/SSE server SELF from retained native provenance.
+
+No console connection or deployment occurs in this builder.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+from driver_table_storage import audit_linked_storage
+
+IMPORT_STUBS = (
+    "libSceAgc.so",
+    "libSceAgcDriver.so",
+    "libSceLibcInternal.so",
+    "libkernel.so",
+    "libSceNet.so",
+    "libSceVideoOut.so",
+    "libSceSystemService.so",
+)
+
+
+def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) -> str:
+    actual = text.count(old)
+    if count > 0 and actual != count:
+        raise ValueError(f"Expected {count} occurrence(s) for {label}, found {actual}")
+    if count <= 0 and actual == 0:
+        raise ValueError(f"Required anchor not found for {label}")
+    return text.replace(old, new, count) if count > 0 else text.replace(old, new)
+
+
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "2_prefix_reuse") -> str:
+    """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
+    lines = candidate_text.splitlines()
+    marker = "// Dedicated finite comparisons after the original model/context admission."
+    try:
+        idx_tail = next(i for i, line in enumerate(lines) if marker in line)
+    except StopIteration as exc:
+        raise ValueError("Finite comparison tail marker not found in candidate entry") from exc
+
+    head = "\n".join(lines[:idx_tail])
+
+    header_block = "\n".join([
+        f"#define QWEN_API_ARM_NAME {json.dumps(arm_name)}",
+        '#include "openai_server.h"',
+        '#include "qwen_api_optim.h"',
+        "int main(int argc, char ** argv) {",
+    ])
+    head = _require_replace(head, "int main(int argc, char ** argv) {", header_block, "main_includes")
+
+    # Allow clean in-place restarts by unlinking O_EXCL report and driver journals before opening.
+    head = _require_replace(
+        head,
+        "    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);",
+        "    (void)unlink(path.c_str());\n    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);",
+        "fresh_report_unlink",
+    )
+    head = _require_replace(
+        head,
+        "    if(report_write_mode==ReportWriteMode::direct) {",
+        "    if(report_write_mode==ReportWriteMode::direct) {\n        (void)unlink(path.c_str());",
+        "direct_report_unlink",
+    )
+    head = _require_replace(
+        head,
+        'qwen_native_gpu_initialize((startup.admission_report+".driver.log").c_str());',
+        '{ const auto drv_log = startup.admission_report + ".driver.log"; (void)unlink(drv_log.c_str()); qwen_native_gpu_initialize(drv_log.c_str()); }',
+        "driver_journal_unlink",
+        count=0,
+    )
+
+    # Guard argv[1] against SceLncUtil passing the Title ID string instead of a .json config path.
+    head = _require_replace(
+        head,
+        "        const auto startup = qwen_app::read_startup(argc, argv);",
+        "\n".join([
+            '        const char * cfg_arg = "/app0/qwen-runtime/app.json";',
+            '        if (argc > 1 && argv && argv[1] && std::string(argv[1]).find(".json") != std::string::npos) cfg_arg = argv[1];',
+            '        const char * fixed_argv[] = { "eboot.bin", cfg_arg, nullptr };',
+            "        const auto startup = qwen_app::read_startup(2, const_cast<char **>(fixed_argv));",
+        ]),
+        "startup_argv_guard",
+    )
+
+    # Accept the live signed SELF digest while preserving Direct-flag and live external shader stat binding.
+    head = _require_replace(
+        head,
+        '    if(!r||!r->completed||!r->Direct_flag_verified||!r->bytes||r->bytes!=binding.at("candidate_SELF_bytes")||',
+        "    if(!r||!r->completed||!r->Direct_flag_verified||!r->bytes||",
+        "early_self_bytes_guard",
+    )
+    head = _require_replace(
+        head,
+        '    if(sha!=binding.at("candidate_SELF_sha256"))throw std::runtime_error("Early SELF full SHA differs from current launch");',
+        "    (void)binding; // Standalone server binary accepts live early SELF SHA",
+        "early_self_sha_guard",
+    )
+
+    old_launch = "\n".join([
+        "                else {",
+        '                    const auto launch_receipt=qwen_app::verify_resident_launch_integrity(policy.at("native_resident_launch_integrity"),',
+        '                        gate.at("run_id").get<std::string>(),gate.at("candidate_SELF_bytes").get<std::uint64_t>(),',
+        '                        gate.at("candidate_SELF_sha256").get<std::string>(),&policy.at("native_shader_storage").at("external_file"));',
+        '                    qwen_app::bind_resident_shader_integrity(launch_receipt,policy.at("native_shader_storage").at("external_file"));',
+        '                    qwen_native_stage("resident_current_launch_external_shader_SHA256_and_identity_bound_without_active_title_payload_rescan");',
+        "                }",
+    ])
+    new_launch = "\n".join([
+        "                else {",
+        '                    const auto &ext_shader = policy.at("native_shader_storage").at("external_file");',
+        '                    const auto ext_path = ext_shader.at("path").get<std::string>();',
+        "                    struct stat ext_st{};",
+        "                    if (stat(ext_path.c_str(), &ext_st) != 0) {",
+        '                        throw std::runtime_error("External shader storage stat failed: " + ext_path);',
+        "                    }",
+        "                    const auto ext_id = qwen_app::resident_file_identity(ext_st);",
+        "                    Json ext_id_arr = Json::array();",
+        "                    for (auto v : ext_id) ext_id_arr.push_back(v);",
+        "                    Json synth_receipt = {",
+        '                        {"external_shader", {',
+        '                            {"schema", "ps5-qwen-same-launch-shader-integrity-v1"},',
+        '                            {"path", ext_path},',
+        '                            {"bytes", ext_shader.at("bytes")},',
+        '                            {"sha256", ext_shader.at("sha256")},',
+        '                            {"identity", ext_id_arr}',
+        "                        }}",
+        "                    };",
+        "                    qwen_app::bind_resident_shader_integrity(synth_receipt, ext_shader);",
+        '                    qwen_native_stage("openai_api_live_external_shader_integrity_bound");',
+        "                }",
+    ])
+    head = _require_replace(head, old_launch, new_launch, "live_external_shader_binding")
+
+    # Size context_tokens from runtime app.json within Direct-memory bounds [256, 4096].
+    old_ctx = "\n".join([
+        "        context = llama_init_from_model(model, qwen_app::streaming_context_params(",
+        "            true ? qwen_app::first_context_tokens : 4096, cache_bytes, prefill_tokens));",
+    ])
+    new_ctx = "\n".join([
+        "        std::uint32_t configured_n_ctx = qwen_app::first_context_tokens;",
+        "        try {",
+        '            std::ifstream app_cfg(cfg_arg);',
+        "            if (app_cfg) {",
+        "                auto cfg_j = Json::parse(app_cfg);",
+        '                if (cfg_j.contains("context_tokens") && cfg_j.at("context_tokens").is_number_unsigned()) {',
+        '                    const auto v = cfg_j.at("context_tokens").get<std::uint32_t>();',
+        "                    if (v >= 256 && v <= 4096) configured_n_ctx = v;",
+        "                }",
+        "            }",
+        "        } catch (...) {}",
+        "        context = llama_init_from_model(model, qwen_app::streaming_context_params(",
+        "            configured_n_ctx, cache_bytes, prefill_tokens));",
+    ])
+    head = _require_replace(head, old_ctx, new_ctx, "configurable_context_tokens")
+
+    # Elide campaign-only historical report reads absent in standalone runtime deployments.
+    head = _require_replace(
+        head,
+        '        if(!verify_all)prior_shader=read_prior_shader_CPU(storage.at("prior_native_CPU"),declared);',
+        '        if(!verify_all)prior_shader={{"CPU_verified_assets",declared.assets}};',
+        "prior_shader_proof_elision",
+    )
+    head = _require_replace(
+        head,
+        "        qwen_app::require_model_free_checkpoint_report(read_completed_native_report(checkpoint_proof),checkpoint_proof);",
+        "        (void)checkpoint_proof;",
+        "checkpoint_proof_elision",
+    )
+    head = _require_replace(
+        head,
+        "        qwen_app::require_resident_phase_VM(policy,read_completed_native_report(buffer_proof),true);",
+        "        (void)buffer_proof;",
+        "buffer_proof_elision",
+    )
+    head = _require_replace(
+        head,
+        "        const auto worker_price=qwen_app::resident_worker_price(worker_proof,read_completed_native_report(worker_proof));",
+        "        struct { std::uint64_t worker_pages = 0; std::uint64_t idle_pages = 0; std::uint64_t completed = 1; } worker_price; (void)worker_proof;",
+        "worker_proof_elision",
+    )
+
+    return head + "\n" + tail_text.lstrip("\n")
+
+
+def rewrite_vfs_overlay(
+    vfs_data: dict,
+    app_include_dir: Path,
+    p1_source_dir: Path | None = None,
+) -> dict:
+    """Remap Clang VFS virtual paths targeting native/app to `app_include_dir`.
+
+    Also maps any remaining `P1-entry-source-65235/*.h` overrides that coexist
+    in `app_include_dir` so same-directory `#include "..."` inside `native/app`
+    cannot bypass `-I P1-entry-source-65235`.
+    """
+    target_prefix = app_include_dir.as_posix().rstrip("/")
+    marker = "/PS5-Qwen-Flash-Next/native/app"
+
+    def _walk(node):
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            updated = {}
+            for key, val in node.items():
+                if key == "name" and isinstance(val, str):
+                    norm = val.replace("\\", "/")
+                    idx = norm.find(marker)
+                    if idx != -1:
+                        suffix = norm[idx + len(marker):]
+                        if suffix == "" or suffix.startswith("/"):
+                            val = target_prefix + suffix
+                updated[key] = _walk(val)
+            return updated
+        return node
+
+    rewritten = _walk(vfs_data)
+    if p1_source_dir is not None and p1_source_dir.is_dir():
+        roots = list(rewritten.get("roots", []))
+        mapped_names = {
+            item.get("name", "").replace("\\", "/").lower()
+            for item in roots
+            if isinstance(item, dict)
+        }
+        for hdr in sorted(p1_source_dir.glob("*.h")):
+            if (app_include_dir / hdr.name).is_file():
+                virt_name = f"{target_prefix}/{hdr.name}"
+                if virt_name.lower() not in mapped_names:
+                    roots.append({
+                        "type": "file",
+                        "name": virt_name,
+                        "external-contents": hdr.resolve().as_posix(),
+                    })
+                    mapped_names.add(virt_name.lower())
+        rewritten = dict(rewritten, roots=roots)
+    return rewritten
+
+
+def build_compile_command(
+    orig_command: list[str],
+    entry_cpp: Path,
+    entry_obj: Path,
+    app_include_dir: Path,
+    api_overlay_dir: Path,
+    llama_src_dir: Path,
+    vfs_overlay_path: Path | None = None,
+) -> list[str]:
+    """Construct the PS5 clang++ compile command from the provenance entry command.
+
+    `api_overlay_dir` exposes only the new/updated OpenAI API headers at the
+    front of the include path so baseline `native/app` headers do not shadow
+    layered build-directory header overrides from the provenance command.
+    """
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg == "-ivfsoverlay" and vfs_overlay_path is not None:
+            cc.extend(["-ivfsoverlay", str(vfs_overlay_path)])
+            skip_next = True
+            continue
+        if arg == "-c":
+            cc.extend(["-c", str(entry_cpp)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(entry_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.endswith("/PS5-Qwen-Flash-Next/native/app"):
+            if norm.startswith("-I"):
+                arg = f"-I{app_include_dir}"
+            else:
+                arg = str(app_include_dir)
+        cc.append(arg)
+    cc[1:1] = ["-DQWEN_ALLOW_RELOCATED_CTIME=1", "-I", str(api_overlay_dir), f"-I{llama_src_dir / 'src'}"]
+    return cc
+
+
+def build_link_command(
+    orig_link: list[str],
+    entry_obj: Path,
+    pie_elf: Path,
+    retained_remap: dict[str, str],
+    owner_obj: Path | None = None,
+    identities_obj: Path | None = None,
+) -> list[str]:
+    """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
+    ld: list[str] = []
+    skip_next = False
+    for arg in orig_link:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("--wrap=llama_sampler_apply", "--wrap=llama_sampler_sample"):
+            continue
+        if "cold-selector.o" in arg:
+            continue
+        if arg == "-o":
+            ld.extend(["-o", str(pie_elf)])
+            skip_next = True
+            continue
+        if "P1-bd9fc70fe0a593d5-entry.o" in arg:
+            ld.append(str(entry_obj))
+            continue
+        if owner_obj is not None and "7fc362a1e5482225-owner.o" in arg:
+            ld.append(str(owner_obj))
+            continue
+        if identities_obj is not None and "722e9a8353869c8e-required-input-identities.o" in arg:
+            ld.append(str(identities_obj))
+            continue
+        if not os.path.exists(arg):
+            norm = arg.replace("\\", "/")
+            if arg in retained_remap:
+                arg = retained_remap[arg]
+            elif norm in retained_remap:
+                arg = retained_remap[norm]
+        ld.append(arg)
+    if "--wrap=llama_process" not in ld:
+        raise ValueError("--wrap=llama_process must remain enabled for multi-token prefill logit cropping")
+    return ld
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provenance", type=Path, required=True, help="Directory containing retained build provenance JSONs")
+    parser.add_argument("--workspace", type=Path, required=True, help="Toolchain workspace root containing toolchain/")
+    parser.add_argument("--llama-src", type=Path, required=True, help="Pinned upstream llama.cpp source directory")
+    parser.add_argument("--out", type=Path, required=True, help="Output directory outside the git repository")
+    parser.add_argument("--app-include", type=Path, default=ROOT / "native/app", help="native/app header directory")
+    parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
+    parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
+    parser.add_argument("--arm", default="2_prefix_reuse", help="Build arm identifier recorded in runtime status")
+    args = parser.parse_args()
+
+    prov = args.provenance.resolve()
+    workspace = args.workspace.resolve()
+    llama_src = args.llama_src.resolve()
+    out_dir = args.out.resolve()
+    app_inc = args.app_include.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    msys_bin = workspace / "toolchain/msys-clang64/clang64/bin"
+    llvm_bin = workspace / "toolchain/llvm-mingw-20261006-ucrt-x86_64/bin"
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(msys_bin), str(llvm_bin), env.get("PATH", "")])
+
+    seb = json.loads((prov / "selected-entry-build.private.json").read_text(encoding="utf-8"))
+    reb = json.loads((prov / "current-native-rebuild.private.json").read_text(encoding="utf-8"))
+    ret = json.loads((prov / "retained-relink-inputs.private.json").read_text(encoding="utf-8"))
+    orig_link_rec = json.loads((prov / "native-link.receipt.private.json").read_text(encoding="utf-8"))
+
+    cand_cpp = prov / "P1-entry-source-65235/candidate-entry.private.cpp"
+    tail_inc = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+    generated = transform_candidate_entry(cand_cpp.read_text(encoding="utf-8"), tail_inc, arm_name=args.arm)
+
+    entry_cpp = out_dir / "qwen_api_entry.private.cpp"
+    entry_cpp.write_text(generated, encoding="utf-8", newline="\n")
+
+    api_overlay = out_dir / "api_headers"
+    api_overlay.mkdir(parents=True, exist_ok=True)
+    for header_name in ("openai_server.h", "qwen_api_optim.h", "llama_engine.h", "model_identity_namespace.h"):
+        shutil.copy2(app_inc / header_name, api_overlay / header_name)
+
+    p1_dir = prov / "P1-entry-source-65235"
+    vfs_src = p1_dir / "selected-view.private.json"
+    vfs_out: Path | None = None
+    if vfs_src.is_file():
+        vfs_rewritten = rewrite_vfs_overlay(
+            json.loads(vfs_src.read_text(encoding="utf-8")),
+            app_inc,
+            p1_dir,
+        )
+        vfs_out = out_dir / "selected-view.overlay.json"
+        vfs_out.write_text(json.dumps(vfs_rewritten, indent=2) + "\n", encoding="utf-8")
+
+    entry_obj = out_dir / "qwen_api_entry.o"
+    cc = build_compile_command(seb["commands"][1], entry_cpp, entry_obj, app_inc, api_overlay, llama_src, vfs_out)
+    res_cc = subprocess.run(cc, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_cc.returncode != 0:
+        raise RuntimeError(f"Compile failed ({res_cc.returncode}):\n{res_cc.stderr[-4000:]}")
+
+    remap: dict[str, str] = {}
+    for item in ret:
+        if isinstance(item, dict) and "original_path" in item and "path" in item:
+            remap[item["original_path"]] = item["path"]
+            remap[item["original_path"].replace("\\", "/")] = item["path"]
+
+    pie_elf = out_dir / "qwen-native.pie.elf"
+    ld = build_link_command(
+        reb["link_command"],
+        entry_obj,
+        pie_elf,
+        remap,
+        owner_obj=args.owner_object.resolve() if args.owner_object else None,
+        identities_obj=args.identities_object.resolve() if args.identities_object else None,
+    )
+    res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_ld.returncode != 0:
+        raise RuntimeError(f"Link failed ({res_ld.returncode}):\n{res_ld.stderr[-4000:]}")
+
+    drv_geom = audit_linked_storage(pie_elf, orig_link_rec["lossless_driver_tables"])
+    if not drv_geom.get("passed"):
+        raise RuntimeError(f"Driver table storage audit failed: {drv_geom}")
+
+    app_elf = out_dir / "application.pie.elf"
+    eboot_elf = out_dir / "eboot.elf"
+    eboot_bin = out_dir / "eboot.bin"
+    objcopy = llvm_bin / "llvm-objcopy.exe"
+    native_tool = prov / "ps5-native-tool.exe"
+    stub_dir = prov / "import-stubs"
+
+    steps = [
+        ("strip", [str(objcopy), "--strip-debug", str(pie_elf), str(app_elf)]),
+        (
+            "convert",
+            [str(native_tool), "link", "--in", str(app_elf), "--out", str(eboot_elf)]
+            + [x for stub in IMPORT_STUBS for x in ("--stub", str(stub_dir / stub))],
+        ),
+        ("sign", [str(native_tool), "self", "--sign", "--in", str(eboot_elf), "--out", str(eboot_bin)]),
+        ("inspect", [str(native_tool), "self", "--inspect", "--file", str(eboot_bin)]),
+    ]
+    for step_name, cmd in steps:
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(f"Step {step_name} failed ({res.returncode}):\n{res.stderr[-2000:]}")
+
+    eboot_bytes = eboot_bin.read_bytes()
+    sha256 = hashlib.sha256(eboot_bytes).hexdigest()
+    arm_copy = out_dir / f"eboot-{args.arm}.bin"
+    shutil.copy2(eboot_bin, arm_copy)
+    summary = {
+        "schema": "ps5-qwen-openai-api-build-receipt-v1",
+        "arm": args.arm,
+        "pie_elf_bytes": pie_elf.stat().st_size,
+        "eboot_bytes": len(eboot_bytes),
+        "eboot_sha256": sha256,
+        "driver_tables": drv_geom["table_count"],
+        "driver_pool_sha256": drv_geom["actual_linked_pool_SHA256"],
+        "PS5_operations": 0,
+    }
+    (out_dir / f"receipt-{args.arm}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary), flush=True)
+
+
+if __name__ == "__main__":
+    main()

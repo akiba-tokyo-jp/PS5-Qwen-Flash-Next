@@ -36,9 +36,12 @@ struct LlamaTimingStats {
     std::uint64_t checkpoint_ns = 0, work_guard_ns = 0, stage_observer_ns = 0;
 };
 
+struct PrefixCacheHelper;
+
 // Model/context admission belongs to the native launcher. This adapter borrows
 // admitted objects and never initializes a driver, loads a file or deploys code.
 class LlamaEngine final : public Engine {
+    friend struct PrefixCacheHelper;
 public:
     LlamaEngine(llama_model * model, llama_context * context, std::uint32_t prefill_tokens = 1);
     ~LlamaEngine() override;

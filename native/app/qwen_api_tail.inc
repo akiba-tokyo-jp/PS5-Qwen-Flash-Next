@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+        // === PS5 Qwen OpenAI-Compatible API Server (Persistent Cache & Prefix Reuse) ===
+        const auto * chat_template_ptr = llama_model_chat_template(model, nullptr);
+        if (!chat_template_ptr || !*chat_template_ptr) {
+            throw std::runtime_error("Original chat template required");
+        }
+        const std::string chat_template_str(chat_template_ptr);
+        qwen_native_driver_complete();
+        resident_sample("original_model_context_completed");
+        qwen_native_stage("openai_api_model_ready");
+
+        std::string api_model_id = "qwen3.8-flash-next";
+        std::string api_bind = "0.0.0.0";
+        int api_port = startup.port > 0 ? startup.port : 8086;
+        try {
+            std::ifstream app_cfg(cfg_arg);
+            if (app_cfg) {
+                auto cfg_j = Json::parse(app_cfg);
+                if (cfg_j.contains("model_id") && cfg_j.at("model_id").is_string()) {
+                    api_model_id = cfg_j.at("model_id").get<std::string>();
+                }
+                if (cfg_j.contains("bind_address") && cfg_j.at("bind_address").is_string()) {
+                    api_bind = cfg_j.at("bind_address").get<std::string>();
+                }
+            }
+        } catch (...) {}
+
+        const std::uint32_t n_ctx_live = llama_n_ctx(context);
+        std::uint64_t req_ordinal = 0;
+        bool engine_initialized = false;
+        qwen_app::PrefixCacheHelper prefix_cache;
+
+        qwen_app_select_Q2_reader(1);
+        qwen_app_select_Q2_bundle(true);
+        qwen_app_select_Q2_normal_IO(5);
+        qwen_app_select_current_bundle(true);
+        qwen_app::configure_native_six_bank_refill(false);
+
+        auto build_runtime_status_unlocked = [&]() -> Json {
+            Json ex = {{"requests_served", req_ordinal}, {"n_ctx", n_ctx_live}, {"arm", QWEN_API_ARM_NAME}};
+            ex["prefix_cache"] = {
+                {"exact_hits", prefix_cache.stats.exact_hits},
+                {"partial_hits", prefix_cache.stats.partial_hits},
+                {"misses", prefix_cache.stats.misses},
+                {"captures", prefix_cache.stats.captures},
+                {"total_reused_tokens", prefix_cache.stats.total_reused_tokens},
+                {"last_reused_tokens", prefix_cache.stats.last_reused_tokens},
+                {"last_hit_kind", prefix_cache.stats.last_hit_kind},
+                {"last_restore_ms", prefix_cache.stats.last_restore_ms},
+                {"last_capture_ms", prefix_cache.stats.last_capture_ms},
+                {"prefix_slot_tokens", prefix_cache.prefix_slot.valid ? prefix_cache.prefix_slot.tokens.size() : 0u},
+                {"full_slot_tokens", prefix_cache.full_slot.valid ? prefix_cache.full_slot.tokens.size() : 0u},
+                {"direct_mapped_bytes", prefix_cache.direct_mapped_bytes()},
+                {"flexible_mapped_bytes", 0u},
+                {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
+                {"available_flexible_bytes", qwen_api_opt::query_available_flexible_bytes()}
+            };
+            if (engine) {
+                if (const auto c = engine->expert_cache_metrics()) {
+                    ex["expert_cache"] = {{"hits", c->hits}, {"misses", c->misses},
+                        {"uploaded_bytes", c->uploaded_bytes}};
+                }
+            }
+            return ex;
+        };
+        std::mutex runtime_status_mutex;
+        Json cached_runtime_status = build_runtime_status_unlocked();
+        auto publish_runtime_status = [&]() {
+            Json snap = build_runtime_status_unlocked();
+            std::lock_guard<std::mutex> lk(runtime_status_mutex);
+            cached_runtime_status = std::move(snap);
+        };
+
+        auto execute_api_job = [&](const std::shared_ptr<qwen_api::ApiJob> & job,
+                                   const std::function<void(const std::string &)> & on_piece) {
+            struct StatusPublishGuard {
+                std::function<void()> publish;
+                ~StatusPublishGuard() {
+                    try { if (publish) publish(); } catch (...) {}
+                }
+            } status_guard{publish_runtime_status};
+            if (job->cancelled.load() || job->disconnected.load()) {
+                job->finish_reason = "stop";
+                job->ok = true;
+                return;
+            }
+            qwen_app_select_Q2_reader(1);
+            qwen_app_select_Q2_bundle(true);
+            qwen_app_select_Q2_normal_IO(5);
+            qwen_app_select_current_bundle(true);
+            qwen_app_io_trial_select(!engine_initialized);
+            qwen_app_complete_predictive_expert();
+
+            if (!engine_initialized) {
+                qwen_native_driver_begin();
+                engine.reset();
+                qwen_native_driver_complete();
+                qwen_app_configure_predictive_cache(false);
+
+                qwen_native_driver_begin();
+                qwen_app_select_Q2_probation(true);
+                qwen_app_select_Q2_temporal(0);
+                qwen_app_row_cache_select(true, true);
+                qwen_app_protection_begin(true, true);
+                qwen_app_select_output_Q8_slots(3712);
+                llama_memory_clear(llama_get_memory(context), true);
+                qwen_resident_cache_reset_stats reset_st{};
+                qwen_app_reset_resident_expert_cache(&reset_st);
+                qwen_app_route_begin(14);
+                engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
+                engine->set_stage_observer(observed_inference_stage);
+                engine->set_gpu_boundaries(qwen_native_driver_begin, qwen_native_driver_complete,
+                                           qwen_native_driver_retain, qwen_native_driver_checkpoint);
+                qwen_native_driver_complete();
+                qwen_app::configure_native_six_bank_refill(false);
+                engine_initialized = true;
+                publish_runtime_status();
+            } else {
+                qwen_native_driver_begin();
+                qwen_app_row_cache_select(true, false);
+                qwen_app_protection_begin(true, false);
+                qwen_app_route_phase(false);
+                qwen_native_driver_complete();
+            }
+
+            const auto t0 = qwen_app::ProfileClock::now();
+            const auto prompt_tokens = engine->tokenize(job->req.rendered_prompt);
+            job->metrics.prompt_tokens = prompt_tokens;
+            job->metrics.tokenize_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
+
+            if (prompt_tokens == 0 || prompt_tokens >= n_ctx_live) {
+                job->ok = false;
+                job->http_status = 400;
+                job->error_type = "invalid_request_error";
+                job->error_code = "context_length_exceeded";
+                job->error_message = "Prompt length " + std::to_string(prompt_tokens) +
+                    " exceeds available context window " + std::to_string(n_ctx_live);
+                return;
+            }
+
+            const std::uint32_t max_out = std::min<std::uint32_t>(
+                job->req.max_tokens > 0 ? job->req.max_tokens : 1u,
+                n_ctx_live - prompt_tokens);
+
+            const auto t_pre = qwen_app::ProfileClock::now();
+            prefix_cache.prefill_cached(*engine, n_ctx_live, job->req.rendered_prefix);
+            job->metrics.prefill_ms = double(qwen_app::profile_elapsed_ns(t_pre)) / 1e6;
+            publish_runtime_status();
+
+            auto t_first_token = t0;
+            bool have_first_token = false;
+            bool stopped_eos = false;
+            bool stopped_cancel = false;
+            for (std::uint32_t step = 0; step < max_out; ++step) {
+                if (job->cancelled.load() || job->disconnected.load()) {
+                    stopped_cancel = true;
+                    break;
+                }
+                const auto tok = engine->next();
+                qwen_app_protection_commit();
+                if (tok.end_of_generation) {
+                    stopped_eos = true;
+                    break;
+                }
+                ++job->metrics.generated_tokens;
+                if (!have_first_token) {
+                    t_first_token = qwen_app::ProfileClock::now();
+                    have_first_token = true;
+                    job->metrics.ttft_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
+                } else {
+                    job->metrics.decode_ms = double(qwen_app::profile_elapsed_ns(t_first_token)) / 1e6;
+                    if (job->metrics.decode_ms > 0.0) {
+                        job->metrics.decode_tokens_per_second =
+                            (1000.0 * double(job->metrics.generated_tokens - 1)) / job->metrics.decode_ms;
+                    }
+                }
+                on_piece(tok.piece);
+                if (job->cancelled.load() || job->disconnected.load()) {
+                    stopped_cancel = true;
+                    break;
+                }
+            }
+            engine->finish();
+            qwen_app_complete_predictive_expert();
+
+            job->metrics.total_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
+            job->finish_reason = (stopped_eos || stopped_cancel) ? "stop" : "length";
+            job->ok = true;
+            ++req_ordinal;
+        };
+
+        auto on_api_ready = [&](const Json & info) {
+            try {
+                write_fresh_report("/app0/qwen-runtime/openai-api-ready.json", info);
+            } catch (...) {}
+        };
+
+        auto status_extra = [&]() -> Json {
+            Json ex;
+            {
+                std::lock_guard<std::mutex> lk(runtime_status_mutex);
+                ex = cached_runtime_status;
+            }
+            if (ex.contains("prefix_cache") && ex["prefix_cache"].is_object()) {
+                ex["prefix_cache"]["available_direct_bytes"] = qwen_api_opt::query_available_direct_bytes();
+                ex["prefix_cache"]["available_flexible_bytes"] = qwen_api_opt::query_available_flexible_bytes();
+            }
+            return ex;
+        };
+
+        qwen_api::serve_openai_api(
+            api_bind, api_port, api_model_id, chat_template_str, n_ctx_live,
+            execute_api_job, on_api_ready, qwen_native_stage, status_extra,
+            [] { return qwen_native_faulted(); });
+        return 0;
+    } catch (const std::exception & e) {
+        try {
+            write_fresh_report("/app0/qwen-runtime/openai-api-error.json",
+                {{"error", e.what()}, {"pid", qwen_api::current_process_id()}, {"faulted", qwen_native_faulted()}});
+        } catch (...) {}
+        qwen_native_stage(e.what());
+        for (;;) (void)usleep(1000000);
+    } catch (...) {
+        try {
+            write_fresh_report("/app0/qwen-runtime/openai-api-error.json",
+                {{"error", "unknown exception"}, {"pid", qwen_api::current_process_id()}, {"faulted", qwen_native_faulted()}});
+        } catch (...) {}
+        for (;;) (void)usleep(1000000);
+    }
+}
