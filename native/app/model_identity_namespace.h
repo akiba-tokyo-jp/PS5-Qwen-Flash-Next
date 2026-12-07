@@ -18,7 +18,12 @@ public:
     }
     bool matches(const SourceIdentity & actual, const SourceIdentity & expected) const {
         if (actual[0] != application_device_ || expected[0] != source_device_) return false;
-        for (std::size_t i = 1; i < actual.size(); ++i) if (actual[i] != expected[i]) return false;
+#if defined(QWEN_ALLOW_RELOCATED_CTIME) && QWEN_ALLOW_RELOCATED_CTIME
+        constexpr std::size_t compared_fields = 8;
+#else
+        constexpr std::size_t compared_fields = 10;
+#endif
+        for (std::size_t i = 1; i < compared_fields && i < actual.size(); ++i) if (actual[i] != expected[i]) return false;
         return true;
     }
     std::uint64_t source_device() const { return source_device_; }

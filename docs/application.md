@@ -22,9 +22,24 @@ at a synchronous boundary, not by releasing uncertain in-flight GPU resources.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/status` | Read-only session/monitor snapshot |
-| `POST /api/generate` | External client generation request |
+| `GET /api/status` | Read-only session/monitor and prefix-cache snapshot |
+| `POST /api/generate` | Legacy external client generation request |
 | `POST /api/cancel` | External client cancellation request |
+| `GET /health` | OpenAI server liveness, model ID, `n_ctx` and queue state |
+| `GET /v1/models` | OpenAI model-list endpoint (`qwen3.8-flash-next`) |
+| `POST /v1/chat/completions` | OpenAI chat completions (JSON and `stream: true` SSE) |
+| `POST /v1/completions` | OpenAI text completions (JSON and `stream: true` SSE) |
+
+`native/app/openai_server.h`, `native/app/qwen_api_optim.h` and
+`native/app/qwen_api_tail.inc` provide the standalone headless OpenAI-compatible
+server built by `tools/build_openai_api_server.py` (no controller or chat UI
+required). All inference executes on one dedicated worker thread so
+thread-affine resident expert caching stays valid across turns, while dual-slot
+`ModelCheckpoint` snapshots in PS5 Direct memory reuse exact and partial
+prompt prefixes. Startup guards `argv[1]` against `SceLncUtil` Title-ID strings
+(falling back to `/app0/qwen-runtime/app.json`) and unlinks stale `O_EXCL`
+report/driver journals before initialization so in-place process restarts
+succeed cleanly.
 
 Generation uses server-sent events. Token payloads are base64-encoded to retain
 raw byte boundaries. The adapter accepts the implemented text-message shape;

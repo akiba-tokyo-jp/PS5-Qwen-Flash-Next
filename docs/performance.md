@@ -82,6 +82,30 @@ final control is missing. These rates are **not a confirmed improvement** and
 are not combined with completed R1/P1 cohorts. See
 [interrupted validation](strata-validation-20261105.md).
 
+## OpenAI API server optimization comparison (2026-12)
+
+On dedicated PS5 Title `PPSA99191` (`qwen3.8-flash-next`, `n_ctx = 2048`, 32
+generated greedy tokens per request), nine native server arms were benchmarked
+end-to-end over HTTP (`/v1/chat/completions`):
+
+| Arm | `R0_cold` (p=67) wall / tok/s | `R3_long_retained` (p=246) prefill / wall | `R4_long_exact` (p=246) prefill / wall / tok/s | `R5_long_shared_prefix` (p=241, 192 reused) prefill / wall / tok/s | Disposition |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `0_baseline` | 9,925.1 ms / 8.923 | 15,018.0 ms / 18,122.4 ms | 13,570.9 ms / 16,042.1 ms / 12.715 | 13,496.5 ms / 16,516.0 ms / 10.389 | Reference |
+| `1_cache_retention` | 9,906.1 ms / 9.095 | 14,176.6 ms / 17,279.7 ms | 13,555.9 ms / 16,023.0 ms / 12.705 | 13,427.0 ms / 16,431.0 ms / 10.435 | Adopted (Stage 1) |
+| `2_prefix_reuse` | 10,092.9 ms / 9.100 | 14,090.4 ms / 17,162.6 ms | **32.8 ms / 2,091.6 ms / 15.209** | **2,724.6 ms / 5,683.1 ms / 10.583** | **Adopted (Stage 2)** |
+| `3a_short_tile_1or2` | 9,971.7 ms / 9.107 | 14,809.8 ms / 17,883.3 ms | 32.8 ms / 2,089.7 ms / 15.281 | 2,729.3 ms / 5,917.0 ms / 10.455 | Rejected (long prefill/wall regression) |
+| `3a_short_tile_1row` | 10,064.7 ms / 9.108 | 14,116.6 ms / 17,203.0 ms | 33.5 ms / 2,094.3 ms / 15.183 | 2,714.4 ms / 5,664.0 ms / 10.600 | Rejected (neutral vs Stage 2) |
+| `3b_st3_readback` | 9,978.2 ms / 9.106 | 14,135.4 ms / 17,214.7 ms | 33.5 ms / 2,088.2 ms / 15.232 | 2,714.4 ms / 5,674.8 ms / 10.591 | Rejected (neutral vs Stage 2) |
+| `3b_st3_group` | 9,962.7 ms / 9.106 | 14,097.9 ms / 17,164.5 ms | 32.8 ms / 2,097.3 ms / 15.221 | 2,721.4 ms / 5,686.3 ms / 10.600 | Rejected (neutral vs Stage 2) |
+| `3c_short_tile_all7_1or2` | 9,996.9 ms / 9.097 | 15,099.3 ms / 18,240.8 ms | 33.4 ms / 3,095.2 ms / 15.283 | 2,701.5 ms / 5,636.0 ms / 10.646 | Rejected (R3/R4 wall regression) |
+| `3c_short_tile_all7_1row` | 9,998.2 ms / 9.116 | 14,140.1 ms / 17,232.3 ms | 32.8 ms / 2,098.4 ms / 15.212 | 2,742.2 ms / 6,137.8 ms / 10.593 | Rejected (R5 wall regression) |
+
+All candidate arms (`2_prefix_reuse` through `3c_short_tile_all7_1row`)
+produced byte-identical greedy token outputs (`eq = True`) across all six
+cases (`R0_cold`, `R1_retained`, `R2_exact_short` at 44->32.1 ms prefill,
+`R3_long_retained`, `R4_long_exact`, `R5_long_shared_prefix`). Only Stages 1
+and 2 (`2_prefix_reuse`) are enabled in `tools/build_openai_api_server.py`.
+
 ## New results
 
 Keep configuration, source/profile provenance, precision, input, output count

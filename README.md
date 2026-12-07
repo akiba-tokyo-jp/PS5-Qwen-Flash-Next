@@ -12,16 +12,29 @@ separately. Start with the [documentation guide](docs/README.md).
 
 ## Project status
 
-As of **2026-11-05**, the completed performance campaign selected **R1 + P1**:
-completed-stage synchronization reuse and a cold-prefill output refinement.
-The later Strata investigation has no adopted optimization. Its two cache-wait
-refinements pass numerical and routing checks; their speed comparison is incomplete.
+As of **2026-12-07**, the repository integrates a headless **OpenAI-compatible
+HTTP/SSE server** (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
+`tools/build_openai_api_server.py`) targeting dedicated PS5 Title `PPSA99191`
+(`qwen3.8-flash-next`, `n_ctx = 2048`) on top of the selected **R1 + P1**
+runtime baseline:
 
-**The latest console session is unresolved.** Model and GPU resource retirement
-completed, but ordinary application exit and restoration of the selected
-application were not confirmed after communication was lost. This repository
-does not establish that a usable service is currently running. See
-[current status and limitations](docs/project-status.md).
+* **Adopted (Stage 1 & Stage 2)**: single-worker resident expert-cache
+  retention with multi-token prefill logit cropping, plus dual-slot
+  `ModelCheckpoint` sequence-state prefix reuse (`2_prefix_reuse`). On the
+  6-case live HTTP server cohort with exact greedy token parity, 246-token
+  exact-prefix prefill drops from **13,570.9 ms to 32.8 ms** (wall **16,042.1 ms
+  to 2,091.6 ms**), and 241-token shared-prefix prefill (192 tokens reused)
+  drops from **13,496.5 ms to 2,724.6 ms** (wall **16,516.0 ms to 5,683.1 ms**).
+* **Evaluated and not adopted (Stage 3)**: six Short-Tile shader (`1row`,
+  `1or2`, 2-module and 7-module) and Strata `ST3` cache-wait (`group`,
+  `readback`) variants matched greedy outputs on the live server cohort without
+  consistent net speedup over `2_prefix_reuse`, so baseline shaders/cache wait
+  remain selected.
+
+Committed execution and deployment flags in `config/development.json` remain
+disabled, and private provenance inputs remain outside Git. See
+[current status and limitations](docs/project-status.md) and
+[performance and validation](docs/performance.md).
 
 ## Measured performance
 
