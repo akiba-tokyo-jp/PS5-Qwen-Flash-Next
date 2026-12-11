@@ -95,6 +95,18 @@ public:
         ++scheduler_slot_map_counts[3];
         return true;
     }
+    bool try_skip_unchanged(ggml_backend_t backend, unsigned layer, const ggml_tensor * source,
+                            ggml_tensor * destination) {
+        if (layer >= sources_.size() || sources_[layer] != source) return false;
+        if (!valid_[layer] || !scheduler_slot_map_reuse.load(std::memory_order_relaxed)) return false;
+        need(backend == backend_ && geometry(source) && geometry(destination) &&
+             destination->buffer == buffer_ && destination->data == maps_[layer]->data,
+             "Scheduler slot-map storage changed after graph allocation");
+        ++scheduler_slot_map_counts[8];
+        ++scheduler_slot_map_counts[0]; ++scheduler_slot_map_counts[9];
+        ++scheduler_slot_map_counts[2]; scheduler_slot_map_counts[5] += experts * sizeof(std::int32_t);
+        return true;
+    }
     bool publish(ggml_backend_t backend, unsigned layer, const ggml_tensor * source,
                  ggml_tensor * destination) {
         if (layer >= sources_.size() || sources_[layer] != source) return false;

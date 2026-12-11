@@ -18,27 +18,30 @@ HTTP/SSE server** (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
 (`qwen3.8-flash-next`, `n_ctx = 2048`) on top of the selected **R1 + P1**
 runtime baseline:
 
-* **Adopted (Stage 1, Stage 2, Stage 1A multi-slot & Stage 2A lightweight
-  stage sync)**: single-worker resident expert-cache retention with multi-token
-  prefill logit cropping, a **6-slot PS5 Direct-memory prefix/turn-end
-  checkpoint cache with canonical 32-token boundary alignment**
-  (`1a_turn_end_multislot`), and **omission of per-token stage-journal
-  `write`/`fsync` + boundary-memory probes in steady-state API serving**
-  (`2a_light_stage_sync`). On the 17-case single-turn / interleaved 2-session
-  multi-turn / post-long-prefill recovery suite with **17/17 exact greedy token
-  parity**, multi-turn follow-up prefill drops from **43,810.9 ms to 24,238.9 ms**
-  (reused tokens **524/1,344 to 876/1,344**), single-turn mean decode rises from
-  **11.982 to 13.277 tok/s** (warm/exact mean **13.830 to 15.531 tok/s**;
-  multi-turn mean **10.987 to 12.111 tok/s**; post-long-prefill recovery
-  `LP3`/`LP4` **10.841 / 11.595 to 11.917 / 12.850 tok/s**), and total suite
-  time drops from **183,169.0 ms to 158,106.0 ms** (**-25,063.0 ms**).
+* **Adopted (Stage 1, Stage 2, Stage 1A multi-slot, Stage 2A lightweight stage
+  sync & Stage 2B all-hit layer fast-path)**: single-worker resident
+  expert-cache retention with multi-token prefill logit cropping, a **6-slot PS5
+  Direct-memory prefix/turn-end checkpoint cache with canonical 32-token boundary
+  alignment** (`1a_turn_end_multislot`), **omission of per-token stage-journal
+  `write`/`fsync` + boundary-memory probes** (`2a_light_stage_sync`), and
+  **lock-free inactive route-capture bypass plus all-cache-hit MoE layer
+  fast-path** (`2b_all_hit_layer_fastpath`). On the 17-case single-turn /
+  interleaved 2-session multi-turn / post-long-prefill recovery suite with
+  **17/17 exact greedy token parity**, multi-turn follow-up prefill drops from
+  **43,810.9 ms to 24,278.4 ms** (reused tokens **524/1,344 to 876/1,344**),
+  single-turn mean decode rises from **11.982 to 13.383 tok/s** (warm/exact mean
+  **13.830 to 15.692 tok/s**; multi-turn mean **10.987 to 12.117 tok/s**;
+  post-long-prefill recovery `LP3`/`LP4` **10.841 / 11.595 to 11.865 /
+  12.875 tok/s**), and total suite time drops from **183,169.0 ms to
+  157,679.6 ms** (**-25,489.4 ms**).
 * **Evaluated and not adopted**: six Short-Tile shader (`1row`, `1or2`,
   2-module and 7-module) and Strata `ST3` cache-wait (`group`, `readback`)
-  variants proved neutral or slower than `2_prefix_reuse`, and decode hot-expert
+  variants proved neutral or slower than `2_prefix_reuse`; decode hot-expert
   freezing during long prefill (`1b_decode_expert_freeze`, up to 56 experts/layer)
   starved 32-token prefill batches (**19.00 to 15.64 tok/s**, **+16.14 GB** SSD
-  upload) for negligible recovery gain (**10.858 to 10.914 tok/s**), so baseline
-  shaders/cache wait and two-touch probation remain selected.
+  upload) for negligible recovery gain (**10.858 to 10.914 tok/s**); and a
+  zero-allocation 1-pass F32 CPU greedy sampler (`2a2_direct_greedy_sampler`)
+  remained neutral within measurement noise (**-100.6 ms / -0.06%** overall).
 
 Committed execution and deployment flags in `config/development.json` remain
 disabled, and private provenance inputs remain outside Git. See

@@ -39,17 +39,19 @@ A standalone headless OpenAI-compatible HTTP/SSE server (`native/app/openai_serv
 `n_ctx = 2048`). Single-worker resident expert-cache retention with prefill
 logit cropping (Stage 1), `ModelCheckpoint` sequence-state prefix reuse
 (Stage 2, `2_prefix_reuse`, extended on 2026-12-12 to the 6-slot canonical-32
-and `kpool`-aligned turn-end cache `1a_turn_end_multislot`), and lightweight
+and `kpool`-aligned turn-end cache `1a_turn_end_multislot`), lightweight
 steady-state stage synchronization omitting validation-only per-token stage
-journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`) were
-adopted after demonstrating exact-prefix, shared-prefix and interleaved
-multi-turn prefill/TTFT reductions plus ~10-12% decode throughput gains with
-**17/17** exact greedy token parity and clean in-place restart stability. Six
-Short-Tile shader and Strata `ST3` cache-wait variants, plus decode hot-expert
-freezing during long prefill (`1b_decode_expert_freeze`), were benchmarked on
-live HTTP workloads and excluded because none improved end-to-end performance
-without prefill regressions. See [performance](performance.md) and
-[application](application.md).
+journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`), and
+lock-free inactive route-capture bypass plus all-cache-hit MoE layer fast-path
+(`2b_all_hit_layer_fastpath`) were adopted after demonstrating exact-prefix,
+shared-prefix and interleaved multi-turn prefill/TTFT reductions plus ~11-13%
+decode throughput gains with **17/17** exact greedy token parity and clean
+in-place restart stability. Six Short-Tile shader and Strata `ST3` cache-wait
+variants, decode hot-expert freezing during long prefill
+(`1b_decode_expert_freeze`), and a zero-allocation 1-pass CPU greedy sampler
+(`2a2_direct_greedy_sampler`) were benchmarked on live HTTP workloads and
+excluded because none added consistent net speedup without regressions. See
+[performance](performance.md) and [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record
 

@@ -2,6 +2,7 @@
 #include "completed_expert_routes.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -25,8 +26,10 @@ struct Observer {
 std::unique_ptr<Observer> observer;
 std::mutex observer_mutex;
 bool capture_quarantined=false;
+std::atomic<bool> observer_active{false};
 [[noreturn]] void fail(const char * message) {
     capture_quarantined=true;
+    observer_active.store(false,std::memory_order_release);
     if(observer)observer->failed=true;
     throw qwen_app::ExpertRouteCaptureError(message);
 }
@@ -55,6 +58,7 @@ void begin_completed_expert_routes() {
     std::lock_guard<std::mutex> lock(observer_mutex);
     if(capture_quarantined||observer)fail("Completed expert-route capture cannot replace a live or failed owner");
     observer=std::make_unique<Observer>();
+    observer_active.store(true,std::memory_order_release);
 }
 bool completed_expert_routes_pending() {
     std::lock_guard<std::mutex> lock(observer_mutex);
@@ -78,7 +82,9 @@ void compare_completed_expert_route_ranges(std::uint32_t first,std::uint32_t sec
 }
 void quarantine_completed_expert_routes() {
     std::lock_guard<std::mutex> lock(observer_mutex);
-    capture_quarantined=true;if(observer)observer->failed=true;
+    capture_quarantined=true;
+    observer_active.store(false,std::memory_order_release);
+    if(observer)observer->failed=true;
 }
 SingleTokenExpertRoutes last_completed_single_token_routes() {
     std::lock_guard<std::mutex> lock(observer_mutex);healthy();
@@ -100,12 +106,18 @@ std::vector<CompletedExpertRoute> finish_completed_expert_routes(std::uint64_t c
     // Retained evidence owns only its completed rows. Do not carry the full
     // capture capacity into the next request or retain per-row JSON objects.
     std::vector<CompletedExpertRoute> result(observer->rows.begin(),observer->rows.begin()+observer->used);
-    observer.reset();return result;
+    observer.reset();
+    observer_active.store(false,std::memory_order_release);
+    return result;
 }
 }
 
 extern "C" void __wrap_ggml_backend_tensor_get_async(ggml_backend_t backend,
         const ggml_tensor * tensor,void * target,size_t offset,size_t bytes) {
+    if(!observer_active.load(std::memory_order_acquire)) {
+        __real_ggml_backend_tensor_get_async(backend,tensor,target,offset,bytes);
+        return;
+    }
     bool capture=false;
     {
         std::lock_guard<std::mutex> lock(observer_mutex);
@@ -132,14 +144,18 @@ extern "C" void __wrap_ggml_backend_tensor_get_async(ggml_backend_t backend,
     try {
         __real_ggml_backend_tensor_get_async(backend,tensor,target,offset,bytes);
         if(capture){std::lock_guard<std::mutex> lock(observer_mutex);if(observer&&!capture_quarantined)observer->get_returned=true;}
-    }catch(...){std::lock_guard<std::mutex> lock(observer_mutex);if(observer){observer->failed=true;capture_quarantined=true;}throw;}
+    }catch(...){std::lock_guard<std::mutex> lock(observer_mutex);observer_active.store(false,std::memory_order_release);if(observer){observer->failed=true;capture_quarantined=true;}throw;}
 }
 
 extern "C" void __wrap_ggml_backend_synchronize(ggml_backend_t backend) {
     // Always preserve the original synchronization, including when capture is
     // disabled or a provider performs an internal synchronization during GET.
+    if(!observer_active.load(std::memory_order_acquire)) {
+        __real_ggml_backend_synchronize(backend);
+        return;
+    }
     try {__real_ggml_backend_synchronize(backend);}
-    catch(...){std::lock_guard<std::mutex> lock(observer_mutex);if(observer){observer->failed=true;capture_quarantined=true;}throw;}
+    catch(...){std::lock_guard<std::mutex> lock(observer_mutex);observer_active.store(false,std::memory_order_release);if(observer){observer->failed=true;capture_quarantined=true;}throw;}
     std::lock_guard<std::mutex> lock(observer_mutex);
     if(capture_quarantined||!observer||!observer->ids||!observer->get_returned||observer->backend!=backend)return;
     if(observer->producer!=std::this_thread::get_id())return;

@@ -39,7 +39,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "2a_light_stage_sync") -> str:
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "2b_all_hit_layer_fastpath") -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -301,6 +301,8 @@ def build_link_command(
     retained_remap: dict[str, str],
     owner_obj: Path | None = None,
     identities_obj: Path | None = None,
+    capture_obj: Path | None = None,
+    cache_obj: Path | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
     ld: list[str] = []
@@ -317,25 +319,150 @@ def build_link_command(
             ld.extend(["-o", str(pie_elf)])
             skip_next = True
             continue
-        if "P1-bd9fc70fe0a593d5-entry.o" in arg:
+        resolved = arg
+        if not os.path.exists(resolved):
+            norm = resolved.replace("\\", "/")
+            if resolved in retained_remap:
+                resolved = retained_remap[resolved]
+            elif norm in retained_remap:
+                resolved = retained_remap[norm]
+        if "P1-bd9fc70fe0a593d5-entry.o" in arg or "P1-bd9fc70fe0a593d5-entry.o" in resolved:
             ld.append(str(entry_obj))
             continue
-        if owner_obj is not None and "7fc362a1e5482225-owner.o" in arg:
+        if owner_obj is not None and ("7fc362a1e5482225-owner.o" in arg or "7fc362a1e5482225-owner.o" in resolved):
             ld.append(str(owner_obj))
             continue
-        if identities_obj is not None and "722e9a8353869c8e-required-input-identities.o" in arg:
+        if identities_obj is not None and ("722e9a8353869c8e-required-input-identities.o" in arg or "722e9a8353869c8e-required-input-identities.o" in resolved):
             ld.append(str(identities_obj))
             continue
-        if not os.path.exists(arg):
-            norm = arg.replace("\\", "/")
-            if arg in retained_remap:
-                arg = retained_remap[arg]
-            elif norm in retained_remap:
-                arg = retained_remap[norm]
-        ld.append(arg)
+        if capture_obj is not None and ("58b802f609c8221b-capture.o" in arg or "58b802f609c8221b-capture.o" in resolved):
+            ld.append(str(capture_obj))
+            continue
+        if cache_obj is not None and ("9ff5e9628df23bea-cache.o" in arg or "9ff5e9628df23bea-cache.o" in resolved):
+            ld.append(str(cache_obj))
+            continue
+        ld.append(resolved)
     if "--wrap=llama_process" not in ld:
         raise ValueError("--wrap=llama_process must remain enabled for multi-token prefill logit cropping")
     return ld
+
+
+def transform_cache_all_hit_fastpath(cache_text: str) -> str:
+    """Skip MoE miss-delivery scaffolding and 512-entry slot-map scan/memcmp on all-cache-hit layers."""
+    out = _require_replace(
+        cache_text,
+        "        size_t advice = 0;\n        if (g.slru.adaptive) {",
+        "        size_t advice = 0;\n        size_t bytes = 0;\n        if (!fills.empty()) {\n        if (g.slru.adaptive) {",
+        "cache_fills_guard_open",
+    )
+    out = _require_replace(
+        out,
+        "        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together\n        size_t bytes = 0;",
+        "        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together",
+        "cache_hoist_bytes",
+    )
+    out = _require_replace(
+        out,
+        "        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;",
+        "        } // !fills.empty()\n\n        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;",
+        "cache_fills_guard_close",
+    )
+    out = _require_replace(
+        out,
+        "        if(scheduler_slot_maps&&scheduler_slot_maps->publish(backend,unsigned(il),src,dst))return true;",
+        "        if(fills.empty()&&scheduler_slot_maps&&scheduler_slot_maps->try_skip_unchanged(backend,unsigned(il),src,dst))return true;\n        if(scheduler_slot_maps&&scheduler_slot_maps->publish(backend,unsigned(il),src,dst))return true;",
+        "cache_slot_map_skip_unchanged",
+    )
+    return out
+
+
+def _defined_external_symbols(nm_exe: Path, obj_path: Path, env: dict[str, str]) -> set[str]:
+    res = subprocess.run(
+        [str(nm_exe), "--defined-only", "-g", str(obj_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"llvm-nm failed on {obj_path}: {res.stderr}")
+    return {line.strip().split()[-1] for line in res.stdout.splitlines() if len(line.strip().split()) >= 2}
+
+
+def build_route_capture_compile_command(
+    orig_command: list[str],
+    capture_cpp: Path,
+    capture_obj: Path,
+    app_include_dir: Path,
+    llama_src_dir: Path,
+) -> list[str]:
+    """Construct the PS5 clang++ compile command for completed_expert_routes.cpp."""
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ", "-ivfsoverlay"):
+            skip_next = True
+            continue
+        if arg == "-c":
+            cc.extend(["-c", str(capture_cpp)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(capture_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.endswith("/PS5-Qwen-Flash-Next/native/app"):
+            arg = f"-I{app_include_dir}" if norm.startswith("-I") else str(app_include_dir)
+        cc.append(arg)
+    cc[1:1] = ["-I", str(app_include_dir), "-I", str(llama_src_dir / "ggml/include")]
+    return cc
+
+
+def build_cache_compile_command(
+    orig_command: list[str],
+    cache_cpp: Path,
+    cache_obj: Path,
+    app_include_dir: Path,
+    api_overlay_dir: Path,
+    vfs_overlay_path: Path,
+) -> list[str]:
+    """Construct the PS5 clang++ compile command for the MoE cache object."""
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg == "-ivfsoverlay":
+            cc.extend(["-ivfsoverlay", str(vfs_overlay_path)])
+            skip_next = True
+            continue
+        if arg == "-c":
+            cc.extend(["-c", str(cache_cpp)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(cache_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.endswith("/PS5-Qwen-Flash-Next/native/app") or norm.endswith("/PS5-Qwen-Flash-Next-refill/native/app"):
+            arg = f"-I{app_include_dir}" if norm.startswith("-I") else str(app_include_dir)
+        cc.append(arg)
+    cc[1:1] = ["-DQWEN_ALLOW_RELOCATED_CTIME=1", "-I", str(api_overlay_dir), "-I", str(app_include_dir)]
+    return cc
 
 
 def main() -> None:
@@ -347,7 +474,8 @@ def main() -> None:
     parser.add_argument("--app-include", type=Path, default=ROOT / "native/app", help="native/app header directory")
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
-    parser.add_argument("--arm", default="2a_light_stage_sync", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
+    parser.add_argument("--arm", default="2b_all_hit_layer_fastpath", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -376,7 +504,7 @@ def main() -> None:
 
     api_overlay = out_dir / "api_headers"
     api_overlay.mkdir(parents=True, exist_ok=True)
-    for header_name in ("openai_server.h", "qwen_api_optim.h", "llama_engine.h", "model_identity_namespace.h"):
+    for header_name in ("openai_server.h", "qwen_api_optim.h", "llama_engine.h", "model_identity_namespace.h", "scheduler_slot_maps.h"):
         shutil.copy2(app_inc / header_name, api_overlay / header_name)
 
     p1_dir = prov / "P1-entry-source-65235"
@@ -403,6 +531,46 @@ def main() -> None:
             remap[item["original_path"]] = item["path"]
             remap[item["original_path"].replace("\\", "/")] = item["path"]
 
+    nm_exe = llvm_bin / "llvm-nm.exe"
+    capture_cpp = app_inc / "completed_expert_routes.cpp"
+    capture_obj = out_dir / "qwen_api_capture.o"
+    cc_cap = build_route_capture_compile_command(seb["commands"][1], capture_cpp, capture_obj, app_inc, llama_src)
+    res_cap = subprocess.run(cc_cap, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_cap.returncode != 0:
+        raise RuntimeError(f"Route-capture compile failed ({res_cap.returncode}):\n{res_cap.stderr[-4000:]}")
+    orig_cap_path = Path(next(v for k, v in remap.items() if "58b802f609c8221b-capture.o" in v or "58b802f609c8221b-capture.o" in k))
+    miss_cap = _defined_external_symbols(nm_exe, orig_cap_path, env) - _defined_external_symbols(nm_exe, capture_obj, env)
+    if miss_cap:
+        raise RuntimeError(f"Route-capture object missing required symbols: {sorted(miss_cap)}")
+
+    cache_prov = (args.cache_provenance.resolve() if args.cache_provenance
+                  else (prov.parent.parent / "performance-20261102/selected-cache-original-overlay-object-65094").resolve())
+    cache_rec = json.loads((cache_prov / "result.private.json").read_text(encoding="utf-8"))
+    cache_vfs_rewritten = rewrite_vfs_overlay(
+        json.loads((cache_prov / "selected-view.private.json").read_text(encoding="utf-8")),
+        app_inc,
+        cache_prov,
+    )
+    cache_vfs_out = out_dir / "cache-selected-view.overlay.json"
+    cache_vfs_out.write_text(json.dumps(cache_vfs_rewritten, indent=2) + "\n", encoding="utf-8")
+    cache_cpp_out = out_dir / "qwen_api_cache.private.cpp"
+    cache_cpp_out.write_text(
+        transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    cache_obj = out_dir / "qwen_api_cache.o"
+    cc_cache = build_cache_compile_command(
+        cache_rec["command"], cache_cpp_out, cache_obj, app_inc, api_overlay, cache_vfs_out
+    )
+    res_cache = subprocess.run(cc_cache, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_cache.returncode != 0:
+        raise RuntimeError(f"MoE cache compile failed ({res_cache.returncode}):\n{res_cache.stderr[-4000:]}")
+    orig_cache_path = Path(next(v for k, v in remap.items() if "9ff5e9628df23bea-cache.o" in v or "9ff5e9628df23bea-cache.o" in k))
+    miss_cache = _defined_external_symbols(nm_exe, orig_cache_path, env) - _defined_external_symbols(nm_exe, cache_obj, env)
+    if miss_cache:
+        raise RuntimeError(f"MoE cache object missing required symbols: {sorted(miss_cache)}")
+
     pie_elf = out_dir / "qwen-native.pie.elf"
     ld = build_link_command(
         reb["link_command"],
@@ -411,6 +579,8 @@ def main() -> None:
         remap,
         owner_obj=args.owner_object.resolve() if args.owner_object else None,
         identities_obj=args.identities_object.resolve() if args.identities_object else None,
+        capture_obj=capture_obj,
+        cache_obj=cache_obj,
     )
     res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_ld.returncode != 0:

@@ -72,7 +72,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "2a_light_stage_sync"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "2b_all_hit_layer_fastpath"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         out = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail, arm_name="2_prefix_reuse")
 
@@ -171,6 +171,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             "D:/old/P1-bd9fc70fe0a593d5-entry.o",
             "D:/old/7fc362a1e5482225-owner.o",
             "D:/old/722e9a8353869c8e-required-input-identities.o",
+            "D:/old/58b802f609c8221b-capture.o",
+            "D:/old/9ff5e9628df23bea-cache.o",
             "C:/missing/retained_lib.a",
             "-o",
             "D:/old/pie.elf",
@@ -182,6 +184,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             {"C:/missing/retained_lib.a": "D:/retained/retained_lib.a"},
             owner_obj=Path("D:/out/owner.o"),
             identities_obj=Path("D:/out/ids.o"),
+            capture_obj=Path("D:/out/capture.o"),
+            cache_obj=Path("D:/out/cache.o"),
         )
         self.assertIn("--wrap=llama_process", ld)
         self.assertNotIn("--wrap=llama_sampler_apply", ld)
@@ -190,7 +194,28 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn(str(Path("D:/out/entry.o")), ld)
         self.assertIn(str(Path("D:/out/owner.o")), ld)
         self.assertIn(str(Path("D:/out/ids.o")), ld)
+        self.assertIn(str(Path("D:/out/capture.o")), ld)
+        self.assertIn(str(Path("D:/out/cache.o")), ld)
         self.assertIn("D:/retained/retained_lib.a", ld)
+
+    def test_transform_cache_all_hit_fastpath_and_fail_closed(self) -> None:
+        synthetic_cache = NL.join([
+            "        size_t advice = 0;",
+            "        if (g.slru.adaptive) {",
+            "            advice += 1;",
+            "        }",
+            "        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together",
+            "        size_t bytes = 0;",
+            "        bytes += 64;",
+            "        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;",
+            "        if(scheduler_slot_maps&&scheduler_slot_maps->publish(backend,unsigned(il),src,dst))return true;",
+        ])
+        out = builder.transform_cache_all_hit_fastpath(synthetic_cache)
+        self.assertIn("if (!fills.empty()) {", out)
+        self.assertIn("} // !fills.empty()", out)
+        self.assertIn("try_skip_unchanged(backend,unsigned(il),src,dst)", out)
+        with self.assertRaises(ValueError):
+            builder.transform_cache_all_hit_fastpath(synthetic_cache.replace("size_t advice = 0;", "size_t bad = 0;"))
 
     def test_model_identity_namespace_default_and_relocated_ctime_modes(self) -> None:
         clangxx = find_host_clangxx()
@@ -380,6 +405,153 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     f"-I{ROOT / 'native/app'}",
                     f"-I{ROOT / 'native/qwen_flash_next'}",
                     str(probe_cpp),
+                    "-o",
+                    str(probe_exe),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_all_hit_layer_fastpath_host_contracts(self) -> None:
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "ggml.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_I32 = 1 };",
+                    "enum ggml_op { GGML_OP_NONE = 0, GGML_OP_RESHAPE = 1 };",
+                    "enum ggml_status { GGML_STATUS_SUCCESS = 0, GGML_STATUS_FAILED = 1 };",
+                    "struct ggml_context { int dummy; };",
+                    "using ggml_backend_t = void *;",
+                    "using ggml_backend_buffer_t = void *;",
+                    "struct ggml_tensor {",
+                    "    ggml_type type = GGML_TYPE_I32;",
+                    "    ggml_op op = GGML_OP_NONE;",
+                    "    int64_t ne[4]{512, 1, 1, 1};",
+                    "    ggml_tensor * src[2]{nullptr, nullptr};",
+                    "    ggml_tensor * view_src = nullptr;",
+                    "    size_t view_offs = 0;",
+                    "    ggml_backend_buffer_t buffer = nullptr;",
+                    "    void * data = nullptr;",
+                    "    const char * name = \"\";",
+                    "};",
+                    "struct ggml_init_params { size_t mem_size; void * mem_buffer; bool no_alloc; };",
+                    "inline size_t ggml_tensor_overhead() { return sizeof(ggml_tensor); }",
+                    "inline int64_t ggml_nelements(const ggml_tensor * t) { return t->ne[0]*t->ne[1]*t->ne[2]*t->ne[3]; }",
+                    "inline bool ggml_is_contiguous(const ggml_tensor *) { return true; }",
+                    "inline const char * ggml_get_name(const ggml_tensor * t) { return t->name; }",
+                    "ggml_context * ggml_init(ggml_init_params);",
+                    "void ggml_free(ggml_context *);",
+                    "ggml_tensor * ggml_new_tensor_1d(ggml_context *, ggml_type, int64_t);",
+                    "ggml_tensor * ggml_view_1d(ggml_context *, ggml_tensor *, int64_t, size_t);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "ggml-backend.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    '#include "ggml.h"',
+                    "ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors(ggml_context *, ggml_backend_t);",
+                    "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t);",
+                    "void ggml_backend_buffer_free(ggml_backend_buffer_t);",
+                    "void ggml_backend_tensor_set(ggml_tensor *, const void *, size_t, size_t);",
+                    "void ggml_backend_tensor_set_async(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);",
+                    "void ggml_backend_tensor_get(const ggml_tensor *, void *, size_t, size_t);",
+                    "ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t, ggml_tensor *, void *);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "ggml-alloc.h").write_text("#pragma once\n", encoding="utf-8")
+            probe_cpp = tmp_path / "stage2b_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    '#include "scheduler_slot_maps.h"',
+                    '#include "completed_expert_routes.h"',
+                    "#include <cstring>",
+                    "#include <vector>",
+                    "static std::vector<uint8_t> g_dev(8192, 0);",
+                    "static std::vector<ggml_tensor *> g_tensors;",
+                    "static unsigned g_async_sets = 0, g_real_gets = 0, g_real_syncs = 0;",
+                    "ggml_context * ggml_init(ggml_init_params) { return new ggml_context{1}; }",
+                    "void ggml_free(ggml_context * c) { for (auto * t : g_tensors) delete t; g_tensors.clear(); delete c; }",
+                    "ggml_tensor * ggml_new_tensor_1d(ggml_context *, ggml_type tp, int64_t n) {",
+                    "    auto * t = new ggml_tensor(); t->type = tp; t->ne[0] = n; g_tensors.push_back(t); return t;",
+                    "}",
+                    "ggml_tensor * ggml_view_1d(ggml_context *, ggml_tensor * base, int64_t n, size_t offs) {",
+                    "    auto * t = new ggml_tensor(); t->type = base->type; t->ne[0] = n; t->view_src = base; t->view_offs = offs;",
+                    "    t->data = g_dev.data() + offs; g_tensors.push_back(t); return t;",
+                    "}",
+                    "ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors(ggml_context *, ggml_backend_t) {",
+                    "    if (!g_tensors.empty()) { g_tensors[0]->data = g_dev.data(); g_tensors[0]->buffer = g_dev.data(); }",
+                    "    for (size_t i = 1; i < g_tensors.size(); ++i) { g_tensors[i]->buffer = g_dev.data(); g_tensors[i]->data = g_dev.data() + g_tensors[i]->view_offs; }",
+                    "    return g_dev.data();",
+                    "}",
+                    "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t) { return g_dev.size(); }",
+                    "void ggml_backend_buffer_free(ggml_backend_buffer_t) {}",
+                    "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, size_t offs, size_t n) { std::memcpy((uint8_t *)t->data + offs, src, n); }",
+                    "void ggml_backend_tensor_set_async(ggml_backend_t, ggml_tensor * t, const void * src, size_t offs, size_t n) { ++g_async_sets; std::memcpy((uint8_t *)t->data + offs, src, n); }",
+                    "void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, size_t offs, size_t n) { std::memcpy(dst, (const uint8_t *)t->data + offs, n); }",
+                    "ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t b, ggml_tensor * t, void * addr) { t->buffer = b; t->data = addr; return GGML_STATUS_SUCCESS; }",
+                    'extern "C" void __real_ggml_backend_tensor_get_async(ggml_backend_t, const ggml_tensor *, void *, size_t, size_t) { ++g_real_gets; }',
+                    'extern "C" void __real_ggml_backend_synchronize(ggml_backend_t) { ++g_real_syncs; }',
+                    'extern "C" void __wrap_ggml_backend_tensor_get_async(ggml_backend_t, const ggml_tensor *, void *, size_t, size_t);',
+                    'extern "C" void __wrap_ggml_backend_synchronize(ggml_backend_t);',
+                    "int main() {",
+                    "    int dummy_backend = 1;",
+                    "    std::array<int32_t, 512> host_map{}; host_map.fill(-1); host_map[3] = 12;",
+                    "    ggml_tensor src{}, dst{}; src.data = host_map.data();",
+                    "    qwen_app::scheduler_slot_map_reuse.store(true);",
+                    "    qwen_app::SchedulerSlotMaps maps(&dummy_backend, {&src}, 3712);",
+                    "    if (!maps.bind_before_allocation(&dummy_backend, &src, &dst, 0)) return 1;",
+                    "    if (maps.try_skip_unchanged(&dummy_backend, 0, &src, &dst)) return 2;",
+                    "    if (!maps.publish(&dummy_backend, 0, &src, &dst) || g_async_sets != 1) return 3;",
+                    "    const auto reused_before = qwen_app::scheduler_slot_map_counts[2];",
+                    "    if (!maps.try_skip_unchanged(&dummy_backend, 0, &src, &dst) || g_async_sets != 1) return 4;",
+                    "    if (qwen_app::scheduler_slot_map_counts[2] != reused_before + 1) return 5;",
+                    "    maps.verify_completed();",
+                    "    int32_t ids[10]{0,1,2,3,4,5,6,7,8,9};",
+                    "    ggml_tensor topk_base{}, topk{}; topk_base.ne[0]=10; topk_base.ne[1]=1;",
+                    "    topk.op = GGML_OP_RESHAPE; topk.ne[0]=10; topk.src[0]=&topk_base; topk.name=\"ffn_moe_topk-0 (reshaped)\";",
+                    "    __wrap_ggml_backend_tensor_get_async(&dummy_backend, &topk, ids, 0, sizeof(ids));",
+                    "    __wrap_ggml_backend_synchronize(&dummy_backend);",
+                    "    if (g_real_gets != 1 || g_real_syncs != 1 || qwen_app::completed_expert_routes_pending()) return 6;",
+                    "    qwen_app::begin_completed_expert_routes();",
+                    "    __wrap_ggml_backend_tensor_get_async(&dummy_backend, &topk, ids, 0, sizeof(ids));",
+                    "    if (!qwen_app::completed_expert_routes_pending()) return 7;",
+                    "    __wrap_ggml_backend_synchronize(&dummy_backend);",
+                    "    if (qwen_app::completed_expert_routes_pending()) return 8;",
+                    "    qwen_app::quarantine_completed_expert_routes();",
+                    "    __wrap_ggml_backend_tensor_get_async(&dummy_backend, &topk, ids, 0, sizeof(ids));",
+                    "    if (g_real_gets != 3) return 9;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "stage2b_probe.exe"
+            r_cc = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    f"-I{tmp_path}",
+                    f"-I{ROOT / 'native/app'}",
+                    str(probe_cpp),
+                    str(ROOT / "native/app/completed_expert_routes.cpp"),
                     "-o",
                     str(probe_exe),
                 ],

@@ -106,20 +106,22 @@ cases (`R0_cold`, `R1_retained`, `R2_exact_short` at 44->32.1 ms prefill,
 `R3_long_retained`, `R4_long_exact`, `R5_long_shared_prefix`). Only Stages 1
 and 2 (`2_prefix_reuse`) were retained from that nine-arm screen.
 
-### Multi-slot turn-end checkpoint and lightweight stage-sync extensions (2026-12-12)
+### Multi-slot turn-end checkpoint, lightweight stage-sync and all-hit layer fast-path extensions (2026-12-12)
 
 Against the merged `2_prefix_reuse` baseline (`0_baseline` in this follow-up
 campaign), a 17-request HTTP benchmark covering single-turn regimes (6 cases),
 interleaved 2-session multi-turn dialogue (6 cases, 48 tokens/turn) and
 761-token long-prefill shock + decode recovery (5 cases) evaluated Stage 1 and
-Stage 2A server extensions:
+Stage 2 server extensions:
 
 | Arm | Exact greedy parity | Single-turn mean / warm-exact decode | Multi-turn follow-up prefill / mean decode | Long-prefill shock (761 tok) rate / upload | Recovery decode (`LP3` / `LP4`) | Suite total | Disposition |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `0_baseline` (`2_prefix_reuse`) | Reference (17/17) | 11.982 / 13.830 tok/s | 43,810.9 ms / 10.987 tok/s | 19.05 tok/s / 50,302.5 MB | 10.841 / 11.595 tok/s | 183,169.0 ms | Control |
 | `1a_turn_end_multislot` | **17 / 17** | 12.004 / 13.876 tok/s | **24,334.0 ms** / 11.010 tok/s | 19.00 tok/s / 50,394.6 MB | 10.858 / 11.725 tok/s | 162,695.3 ms | Adopted (Stage 1A) |
 | `1b_decode_expert_freeze` | 8 / 17 (5/5 Cohort C) | 12.491 / 14.879 tok/s | 15,349.4 ms / 11.277 tok/s | 15.64 tok/s / 66,536.5 MB | 10.914 / 11.858 tok/s | 172,752.6 ms | Rejected |
-| `2a_light_stage_sync` | **17 / 17** | **13.277 / 15.531 tok/s** | **24,238.9 ms / 12.111 tok/s** | **19.06 tok/s** / 50,394.6 MB | **11.917 / 12.850 tok/s** | **158,106.0 ms** | **Adopted (Stage 2A)** |
+| `2a_light_stage_sync` | **17 / 17** | 13.277 / 15.531 tok/s | 24,238.9 ms / 12.111 tok/s | 19.06 tok/s / 50,394.6 MB | 11.917 / 12.850 tok/s | 158,106.0 ms | Adopted (Stage 2A) |
+| `2a2_direct_greedy_sampler` | 17 / 17 | 13.309 / 15.605 tok/s | 24,313.8 ms / 12.070 tok/s | 19.02 tok/s / 50,394.6 MB | 11.913 / 12.822 tok/s | 158,005.4 ms | Rejected (neutral) |
+| `2b_all_hit_layer_fastpath` | **17 / 17** | **13.383 / 15.692 tok/s** | **24,278.4 ms / 12.117 tok/s** | 19.05 tok/s / 50,394.6 MB | 11.865 / **12.875 tok/s** | **157,679.6 ms** | **Adopted (Stage 2B)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -136,11 +138,20 @@ that drifted across session switches. Building on `1a_turn_end_multislot`,
 `2a_light_stage_sync` omits the validation-only per-token stage observer
 (journal `write`/`fsync` and boundary-memory probes) in steady-state API
 serving while preserving startup/lifecycle stage reporting, lifting decode
-throughput across cold (`9.174 -> 9.889 tok/s`), retained (`10.950 -> 12.051
-tok/s`), exact-prefix (`15.436 / 15.486 -> 17.569 / 17.628 tok/s`), multi-turn
-(`11.010 -> 12.111 tok/s`) and recovery (`10.858 / 11.725 -> 11.917 / 12.850
-tok/s`) regimes with **17/17** exact greedy parity. `2a_light_stage_sync` is
-enabled in `tools/build_openai_api_server.py`.
+throughput by ~10-12%. `2a2_direct_greedy_sampler` wrapped `llama_sampler_sample`
+with a zero-allocation 1-pass F32 CPU greedy scan and preserved 17/17 parity,
+but remained neutral within measurement noise (-0.06% overall; multi-turn mean
+12.111 -> 12.070 tok/s). Building directly on `2a_light_stage_sync`,
+`2b_all_hit_layer_fastpath` adds an atomic lock-free bypass in
+`completed_expert_routes.cpp` when route capture is inactive (eliminating 98
+mutex lock/unlock pairs per token across 48 MoE layers) and skips MoE
+miss-delivery scaffolding plus 512-entry `SchedulerSlotMaps` validation/memcmp
+when `fills.empty()` (`SchedulerSlotMaps::try_skip_unchanged`), improving all
+six single-turn decode regimes (`R0` `9.889 -> 9.937`, `R1` `12.051 -> 12.105`,
+`R2` `17.569 -> 17.668`, `R3` `11.131 -> 11.182`, `R4` `17.628 -> 17.693`, `R5`
+`11.397 -> 11.716 tok/s`; warm/exact mean `+1.04%`) with **17/17** exact greedy
+parity. `2b_all_hit_layer_fastpath` is enabled in
+`tools/build_openai_api_server.py`.
 
 ## New results
 
