@@ -39,11 +39,13 @@ thread-affine resident expert caching stays valid across turns, while a 6-slot
 large-snapshot granularity, canonical 32-token boundary and `kpool`-aligned
 turn-end capture) reuses exact, shared-prefix and multi-turn sequence state.
 Steady-state token generation omits the validation-only per-token stage observer
-(journal `write`/`fsync` and boundary-memory probes) while retaining startup and
-HTTP lifecycle stage reporting. Startup guards `argv[1]` against `SceLncUtil`
-Title-ID strings (falling back to `/app0/qwen-runtime/app.json`) and unlinks
-stale `O_EXCL` report/driver journals before initialization so in-place process
-restarts succeed cleanly.
+(journal `write`/`fsync` and boundary-memory probes), bypasses inactive
+route-capture mutex locks in `completed_expert_routes.cpp`, and skips MoE
+miss-delivery scaffolding and 512-entry slot-map rescans on all-cache-hit layers
+while retaining startup and HTTP lifecycle stage reporting. Startup guards
+`argv[1]` against `SceLncUtil` Title-ID strings (falling back to
+`/app0/qwen-runtime/app.json`) and unlinks stale `O_EXCL` report/driver journals
+before initialization so in-place process restarts succeed cleanly.
 
 Generation uses server-sent events. Token payloads are base64-encoded to retain
 raw byte boundaries. The adapter accepts the implemented text-message shape;
