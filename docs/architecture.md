@@ -27,10 +27,11 @@ flowchart LR
     R[Selected expert misses] --> O[Bounded source owner]
     S --> O
     O --> L[Owned staging leases]
-    L --> C[Bounded expert cache]
-    C --> V[Patched GGML Vulkan execution]
+    L --> C[Bounded 3,712-slot expert cache]
+    K[6-slot Direct-memory prefix/turn-end cache] <--> V[Patched GGML Vulkan execution]
+    C --> V
     V --> T[Tokens and durable completion]
-    T --> M[Read-only monitor / HTTP client]
+    T --> M[OpenAI HTTP/SSE API & read-only monitor]
 ```
 
 This shows ownership/data flow, not measured GPU overlap. Demanded reads use
@@ -57,8 +58,17 @@ and completion must be positive before backing is released or the app is
 ordinarily closed. Unknown completion retains ownership, not permission to retry.
 
 R1 reuses a completed stage boundary. P1 narrows cold-prefill output selection
-after the required trunk while preserving later request selection. These
-mechanisms are distinct from optional experiments in `native/app/`. Complete
+after the required trunk while preserving later request selection. On top of
+`R1 + P1`, the headless OpenAI-compatible server (`native/app/openai_server.h`,
+`native/app/qwen_api_optim.h`, `native/app/qwen_api_tail.inc`) retains the
+3,712-slot expert cache across turns on a single worker thread, crops multi-token
+prefill batches to 1 output row, maintains a 6-slot PS5 Direct-memory
+`ModelCheckpoint` pool (1 GiB Direct reserve floor, 16 MiB large-snapshot
+granularity, canonical 32-token boundary and `kpool`-aligned turn-end snapshots),
+omits validation-only per-token stage journal `write`/`fsync` + boundary-memory
+probes during steady-state decode, and fast-paths inactive route-capture checks
+and all-cache-hit MoE layers (`2b_all_hit_layer_fastpath`). These mechanisms are
+distinct from unmerged experimental providers in `native/app/`. Complete
 numerical/route qualification is separate from observer-free timing.
 
 ## Driver and frontend

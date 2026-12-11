@@ -4,55 +4,48 @@ Write documentation, diagrams, comments, program messages and new commit/PR
 descriptions in English. Keep conversation in the owner's language. Preserve
 technical identifiers and third-party legal notices.
 
-## Current task and navigation
+## Current baseline and navigation
 
-The owner requested README/documentation and branch cleanup for future GitHub
-publication on 2026-11-05. This is host/repository work, not a console operation
-or inference/deployment-policy change. Visibility changes are separate.
 Read [current status](docs/project-status.md) and [documentation](docs/README.md)
-before interpreting dated reports.
+before interpreting dated reports (`*-202610*.md`, `*-202611*.md`).
 
-`main` is the maintained source/documentation baseline. Keep incomplete Strata
-work on `perf/strata-validation-20261105`. Non-integrated historical heads are
-preserved under `archive/20261105/…` tags. See [branch policy](docs/repository-maintenance.md).
-A source merge is not native adoption or deployment.
-
-## Unresolved console state: checkpoint65611
-
-The latest Strata timing candidate completed three requests, all source windows
-and positive model/source/device retirement with zero live device bytes.
-Its FIRST submitted ordinary-close helper has no collected native result.
-Original restoration has NOT started. Transport became unreachable; cause and
-power state are unknown. Do not infer a crash, exit, idle or restored deployment.
-
-All prior hosts are retired; no active host IO owner, successor or retry exists.
-Never poll/restart hosts73912/93037, replay a model, send a second close, rerun
-initializer63121, reboot or depend on recovery. Host current selects R1+P1/c5afc565;
-the last authenticated console SELF is group-timed66ee5fda. They are not known
-to match. Durable native_running is a reservation marker, not a fresh process
-observation. Preserve ALL trial/restore inputs, receipts and cache-window cursors.
-
-Private continuation evidence remains at
-D:/PS5-AI/qwen-flash-next/strata-validation-20261105/ST3-campaign-65608/group-first.
-Current's active-console.private.json is authoritative local operator state.
-After an actual external availability change, resolve the EXACT original close
-plan first. --collect-close must never resubmit it. Positive ordinary exit and
-selected-file restoration precede another model operation.
-record_closed_strata_case.py and --completed-prefix-from are PREPARED paths,
-not completed native restoration. Reuse both numerical qualifications and both
-first timing cases; never restart the campaign from its beginning.
+`main` is the maintained source and documentation baseline. On top of the
+selected **R1 + P1** engine/driver profile, `main` integrates the standalone
+headless **OpenAI-compatible HTTP/SSE server** (`native/app/openai_server.h`,
+`native/app/qwen_api_optim.h`, `native/app/qwen_api_tail.inc`,
+`tools/build_openai_api_server.py`) targeting dedicated PS5 Title `PPSA99191`
+(`PS5 Qwen Flash Next`, fixed model `qwen3.8-flash-next`, `n_ctx = 2048`) with
+the adopted **`2b_all_hit_layer_fastpath`** runtime stack. Non-integrated
+historical heads remain preserved under `archive/20261105/…` tags; see
+[branch policy](docs/repository-maintenance.md). A source merge is not automatic
+console deployment.
 
 ## Selected evidence
 
-The eight-candidate campaign is complete: R1/P1 selected; G1/Q1/Q2/Q3/I1/S1 not
-selected after distinct refinements. Source/stream follow-ups are complete.
-ST1/ST2 are ineligible under the selected Q8_1-disable policy. Both ST3 wait
-refinements match all69 F32 rows/routes/tokens/bytes and normally close their
-numerical cases. Timing is incomplete; no Strata speedup is adopted. See
-[performance](docs/performance.md) and [Strata validation](docs/strata-validation-20261105.md).
+* **Underlying engine/driver campaign (2026-11-02)**: R1/P1 selected; G1/Q1/Q2/Q3/I1/S1
+  not selected after distinct refinements. Source/stream follow-ups complete.
+  ST1/ST2 are ineligible under the selected Q8_1-disable policy.
+* **OpenAI HTTP/SSE server campaigns (2026-12-07 to 2026-12-12)**: adopted
+  single-worker resident expert-cache retention + 1-row prefill logit cropping
+  (Stage 1), 6-slot PS5 Direct-memory `ModelCheckpoint` prefix/turn-end reuse
+  with canonical 32-token boundary alignment (`1a_turn_end_multislot`), omission
+  of validation-only per-token stage journal `write`/`fsync` + boundary-memory
+  probes (`2a_light_stage_sync`), and lock-free inactive route-capture bypass
+  plus all-cache-hit MoE layer slot-map skip (`2b_all_hit_layer_fastpath`),
+  achieving **17/17** exact greedy parity across single-turn, interleaved
+  2-session multi-turn and 761-token long-prefill recovery workloads.
+* **Evaluated and excluded on live HTTP**: six Short-Tile shader variants, both
+  Strata `ST3` cache-wait variants (`group`, `readback`), decode hot-expert
+  freezing (`1b_decode_expert_freeze`), 1-pass F32 CPU greedy sampling
+  (`2a2_direct_greedy_sampler`), next-layer relative SSD prefetch
+  (`3a_relative_pread_prefetch`), cost-gated cache-only compact-rollback width-2
+  speculative decode (`3b_cache_only_speculative`), and post-trunk `n_outputs = 0`
+  mid-prefill short-circuit (`3c_zero_output_mid_prefill`). See
+  [performance](docs/performance.md) and historical
+  [Strata validation](docs/strata-validation-20261105.md).
 
-AMPR/APR/PFS, Kraken and initializer investigation is closed as failed. Another
-source review does not reopen its consumed operations.
+AMPR/APR/PFS, Kraken and initializer investigation remains closed as failed.
+Another source review does not reopen its consumed operations.
 
 ## Native integration invariants
 

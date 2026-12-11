@@ -9,9 +9,10 @@ and [architecture](architecture.md). Driver builds must retain their exact sourc
 profile, application allocator integration and relink provenance.
 
 The generic archive below is an original build input, not a stand-alone recipe
-for the privately retained selected application. Later native generation and
-performance evidence supersede the old initial-admission status; the latest
-console close/restoration is nevertheless unresolved.
+for the privately retained selected application. Later native generation,
+`R1 + P1` qualification and the headless OpenAI-compatible server integration
+supersede the old initial-admission status; see
+[current status](project-status.md).
 
 ## Historical 2026-10-22 integration record
 

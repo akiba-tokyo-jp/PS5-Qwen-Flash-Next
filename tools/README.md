@@ -11,7 +11,7 @@ Read [getting started](../docs/getting-started.md) and
 | Engine source | `fetch_engine.py`: acquire the pinned engine archive |
 | Engine libraries | `build.py`: cross-build with the selected driver and workspace |
 | Interface demo | `build_preview.py`: synthetic preview plus application object checks |
-| OpenAI API server | `build_openai_api_server.py`: reproducible standalone PS5 OpenAI-compatible HTTP/SSE server builder (`2_prefix_reuse`) from local provenance inputs |
+| OpenAI API server | `build_openai_api_server.py`: reproducible standalone PS5 OpenAI-compatible HTTP/SSE server builder (`2b_all_hit_layer_fastpath`, `PS5_operations: 0`) from local provenance inputs |
 | Original conversion | `prepare_model.py`, `convert_model.py`: authenticated preparation contracts |
 | Result review | `analyze_*.py`, `review_*.py`: scope-specific offline interpretation |
 | Experimental builders | `build_*.py`: particular source/profile/provider constructions |
@@ -21,6 +21,6 @@ Some scripts embed historical local paths or require private prior receipts.
 They are evidence/reproduction tools for their original case, not portable
 quick-start commands. A tool name does not imply native qualification or adoption.
 
-Never rerun a consumed native initializer, launch, close or cache-window binding.
-The latest ordinary-close/restoration is unresolved. Existing continuation tools
-preserve completed work; they do not authorize automatic execution.
+Never rerun a consumed native initializer, launch, close or cache-window binding
+without current operator observations. Existing continuation tools preserve
+completed work; they do not authorize automatic execution.

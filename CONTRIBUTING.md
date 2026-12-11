@@ -20,6 +20,7 @@ Python 3.11+ runs these initial checks without a console:
 ```powershell
 python -B -m unittest discover -s tests -p test_development_policy.py -v
 python -B -m unittest discover -s tests -p test_driver_inputs.py -v
+python -B -m unittest discover -s tests -p test_openai_api_server.py -v
 ```
 
 Run checks relevant to a change. Other tests/builders may require the selected
@@ -33,8 +34,8 @@ GitHub Actions workflows are not enabled.
 A source contribution does not authorize console use. Native operations require
 the operator's scope and current observations. Preserve one IO owner, ordinary
 close and positive worker/source/device retirement. Do not replay consumed
-initialization, launch or cache-window bindings. The latest close/restoration
-is unresolved; do not automatically resume it.
+initialization, launch, cache-window or unverified close/restoration bindings
+without current operator observations.
 
 Never bypass a completion gate or lower a reserve simply to make a test run.
 Distinguish hardware limits from application policies; price a changed policy
