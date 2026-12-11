@@ -1,10 +1,10 @@
 # Application and monitor
 
-The source contains a native frontend, a single-owner session, a llama.cpp
-adapter, a streaming HTTP interface and read-only browser/TV monitors.
-[Current status](project-status.md) describes the selected configuration and
-unresolved latest console session. This page is an interface/ownership guide,
-not a claim that a service is currently running.
+The source contains a standalone headless OpenAI-compatible HTTP/SSE server, a
+native session frontend, a single-owner llama.cpp adapter and read-only
+browser/TV monitors. [Current status](project-status.md) describes the selected
+configuration and completed validation scope. This page is an
+interface/ownership guide, not a claim that a service is currently running.
 
 ## Request ownership
 
@@ -47,11 +47,15 @@ while retaining startup and HTTP lifecycle stage reporting. Startup guards
 `/app0/qwen-runtime/app.json`) and unlinks stale `O_EXCL` report/driver journals
 before initialization so in-place process restarts succeed cleanly.
 
-Generation uses server-sent events. Token payloads are base64-encoded to retain
-raw byte boundaries. The adapter accepts the implemented text-message shape;
-media/tool input is not admitted by this text-only interface. Concurrent
-generation receives HTTP 409. Invalid input does not quarantine a healthy model.
-Inspect `native/app/http_app.cpp` for the source-level request/event contract.
+Generation supports both non-streaming JSON responses (including OpenAI `usage`
+and per-request `timings`) and `stream: true` server-sent events. In the
+headless OpenAI server (`native/app/openai_server.h`), concurrent HTTP requests
+are serialized through an internal FIFO job queue onto the single inference
+worker thread, and streamed deltas are flushed strictly on valid UTF-8
+codepoint boundaries (`stream_options.include_usage` is also supported). In the
+legacy monitor adapter (`native/app/http_app.cpp`), token payloads are
+base64-encoded, concurrent generation receives HTTP 409, and media/tool inputs
+are rejected without quarantining a healthy model.
 
 The browser monitor has no chat input or operation controls. It polls only
 status and renders text through `textContent`; external clients use the POST
@@ -62,9 +66,11 @@ the documented quick start.
 ## Observability
 
 The status snapshot can report identity, UTC source, request state, generated
-tokens, TTFT, decode rate and completed expert-cache counters. Unknown hardware
-values remain unavailable. Native CPU-use clock units and GPU utilization are
-not qualified counters; the interface must not invent them.
+tokens, TTFT, decode rate and completed expert-cache counters, while the OpenAI
+server's `/api/status` additionally exposes `runtime.arm`, 6-slot `prefix_cache`
+hit/capture/Direct-memory metrics and cumulative `expert_cache` hits/misses/bytes.
+Unknown hardware values remain unavailable. Native CPU-use clock units and GPU
+utilization are not qualified counters; the interface must not invent them.
 
 During a request, the monitor uses a rolling rate; after completion it reports
 the session decode average. Benchmark reports use
@@ -78,16 +84,25 @@ rendering is separate from the monotonic timing used for metrics.
 The native TV renderer uses fixed VideoOut buffers and checks flip completion
 before reuse. Display-only validation does not initialize a model/Vulkan backend.
 A successful first-frame/API-stub test is not a fresh physical TV observation.
-The later selected-profile timing cases are headless; they do not requalify TV
+The headless OpenAI server and selected-profile timing cases do not requalify TV
 behavior simply by completing inference.
 
 ## Host preview and native builds
 
 `tools/build_preview.py` builds the explicit synthetic demo and cross-compiles
 application objects. Its demo banner distinguishes synthetic output from Qwen
-inference. It supplies no measured PS5 hardware utilization. The builder still
-needs the selected Windows toolchain, SDK and pinned upstream source.
-See [getting started](getting-started.md) for parameterized commands.
+inference. It supplies no measured PS5 hardware utilization.
+
+`tools/build_openai_api_server.py` builds and signs the standalone headless
+OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
+`2b_all_hit_layer_fastpath`) from retained native provenance receipts without
+contacting a console (`PS5_operations: 0`). It compiles the server entry,
+recompiles `native/app/completed_expert_routes.cpp` (lock-free inactive bypass)
+and the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged`), verifies
+defined external symbol parity and 673 lossless driver tables, and emits a build
+receipt outside the repository. Both builders require the selected Windows
+toolchain, SDK and pinned upstream source; see
+[getting started](getting-started.md) for parameterized commands.
 
 Native linking connects the actual allocator/lifecycle/static-dispatch provider.
 Compilation, packaging, model admission, numerical checks and ordinary resource

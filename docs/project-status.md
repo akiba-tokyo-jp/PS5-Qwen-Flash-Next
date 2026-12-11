@@ -15,11 +15,14 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 
 | Area | Selected configuration |
 | --- | --- |
+| Target title / serving mode | Dedicated PS5 Title `PPSA99191` (`PS5 Qwen Flash Next`), headless OpenAI-compatible HTTP/SSE server (default port `8086`, model `qwen3.8-flash-next`, `n_ctx = 2048`) |
 | Routed weights | Gate/Up Q2_K; Down Q2_0 MSE |
 | Resident weights | Quantized deployment; BF16 data retained as reference |
 | Activations and KV/recurrent state | Floating point; original F32 input policy |
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
-| Active expert-cache slots | 3,712 |
+| Active expert-cache slots | 3,712 (retained across requests on a single inference worker thread) |
+| Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token boundary & `kpool`-aligned turn-end snapshots) |
+| Steady-state serving path | `2b_all_hit_layer_fastpath` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip) |
 | Demanded source scratch | Existing bounded 8 MiB, four source lanes |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `872cc126…`, selected `cumulative-idle` |
@@ -59,37 +62,34 @@ and [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record
 
-Both Strata cache-wait refinements match all 69 full-vocabulary F32 hashes,
-ordered routes, tokens and output bytes against the selected P1 reference.
-Their numerical cases normally closed and restored the selected files. The
-first timing control also normally closed and restored.
+In the earlier 2026-11-05 single-request Strata session, both `ST3` cache-wait
+refinements matched all 69 full-vocabulary F32 hashes, ordered routes, tokens
+and output bytes against the selected P1 reference. Their numerical cases and
+the first timing control closed and restored normally, whereas transport was
+lost while collecting the ordinary-close receipt of the subsequent timed run
+(leaving that 2026-11-05 session's close confirmation recorded as historical
+`checkpoint65611` in [strata-validation-20261105.md](strata-validation-20261105.md)).
 
-The next timed candidate completed three requests and positively retired model,
-source and device resources with zero live device bytes. Communication was then
-lost while collecting an already submitted ordinary close. The OS close result
-and original-file restoration are **unconfirmed**.
+Subsequent December 2026 work moved live serving and optimization benchmarks to
+dedicated PS5 Title `PPSA99191` (`PS5 Qwen Flash Next`) and evaluated both `ST3`
+cache-wait variants (`3b_st3_readback` and `3b_st3_group`) end-to-end over HTTP,
+where both proved neutral against `2_prefix_reuse` and were not adopted.
 
-The last authenticated installed console image was a timing candidate; the host
-still selects R1+P1. Do not claim matching deployments, an idle console or a
-running service. No reboot, initializer replay, model replay or second close was
-submitted. Cause and power state are unknown. No console work is part of this
-documentation/publication cleanup.
-
-## Remaining work
+## Remaining boundaries and future work
 
 | Item | Status |
 | --- | --- |
 | ST1: existing Q8_1 input-image sharing | Ineligible under the selected floating-activation policy |
 | ST2: SwiGLU plus existing Q8_1 conversion | Ineligible in selected decode/prefill paths |
-| ST3: two cache-local wait refinements | Numerical checks pass; speed comparison incomplete; no adoption |
-| Existing ordinary-close result and restoration | Unconfirmed; resolve before another model operation |
-| Readback-refinement timing and final control | Pending; completed cases must be reused |
-| Broader prompts, long contexts and sustained service | Not qualified by the short reported cohorts |
-| Portable reproduction of the selected executable | Not supplied by a clean checkout alone |
+| ST3: `group` and `readback` cache-local wait refinements | Numerical equivalence passed (2026-11-05); live HTTP timing evaluated on `PPSA99191` (2026-12) and excluded as neutral vs `2_prefix_reuse` |
+| Historical 2026-11-05 `checkpoint65611` close receipt | Preserved as an immutable historical record; superseded for live serving by dedicated Title `PPSA99191` |
+| Context windows beyond `n_ctx = 2048` and multi-hour soak | Not qualified by the bounded 17-request HTTP benchmark suite |
+| Broad task quality vs original BF16 checkpoint | Not established by greedy parity against the quantized `R1 + P1` baseline |
+| Clean-checkout binary reproduction without private provenance | Not supplied by tracked source files alone |
 
-An unavailable or incomplete comparison is not a measured slowdown. A rejection
-applies to its tested configuration, not every future refinement. See
-[the Strata record](strata-validation-20261105.md).
+A rejection applies to its tested configuration, not every future refinement.
+See [performance](performance.md) and
+[the historical Strata record](strata-validation-20261105.md).
 
 ## Repository defaults
 

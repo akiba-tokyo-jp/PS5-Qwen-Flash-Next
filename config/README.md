@@ -6,8 +6,8 @@ Documentation cleanup does not change them.
 
 Other files record particular model/layout, qualification or installation scopes.
 In particular, `production-installation.json` is an installation observation,
-not a live device-health query. The latest unresolved console session is described
-in [current status](../docs/project-status.md).
+not a live device-health query. Current configuration and serving boundaries are
+described in [current status](../docs/project-status.md).
 
 The selected native performance binary used separately compiled application
 policies and authenticated private identity/build receipts. A clean checkout's

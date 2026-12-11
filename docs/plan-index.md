@@ -13,9 +13,8 @@ pending-work statements previously collected here.
 * [Branch maintenance](repository-maintenance.md)
 
 The 2026-11-02 AMPR/APR/PFS, Kraken and initializer closure is a completed failed
-scope, not a verdict on every later inference comparison. The latest ordinary
-close/restoration uncertainty is unresolved. Documentation cleanup reopens no
-old launch binding, initializer or completed source-cache window.
+scope, not a verdict on every later inference comparison. Documentation updates
+reopen no old launch binding, initializer or completed source-cache window.
 
 The long previous ledger remains in
 [the pre-cleanup revision](https://github.com/akiba-tokyo-jp/PS5-Qwen-Flash-Next/blob/ba28680ddd86f2bb3d892755a5981fe30593b96b/docs/plan-index.md).

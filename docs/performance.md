@@ -1,7 +1,11 @@
 # Performance and validation
 
-The latest completed selection is R1 + P1. Results come from short native
-validation cohorts on one PS5, not general answer-quality, long-context or
+The underlying model and driver baseline is **R1 + P1**, extended in the
+maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`2b_all_hit_layer_fastpath`**
+(`1a_turn_end_multislot` + `2a_light_stage_sync` +
+`2b_all_hit_layer_fastpath`). Results come from bounded native validation and
+17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
 ## Metric and conditions
@@ -34,7 +38,8 @@ S1's third condition was retained2, not exact-prefix.
 
 Each change has its own matched control. Multiplying their percentages would
 invent an unmeasured cumulative comparison. P1 establishes no exact-prefix gain.
-The README's selected-profile rates are the P1 candidate means in this table.
+The README's underlying `R1 + P1` baseline table reports the P1 candidate means
+above alongside the later `2b_all_hit_layer_fastpath` OpenAI HTTP suite.
 
 The [complete report](native-performance-comparisons-20261102.md) and
 [JSON evidence](native-performance-comparisons-20261102.json) preserve cohort
@@ -68,19 +73,21 @@ Component correctness is not a whole-model speedup. Single negative screens
 are identified as screens, not ABBA means. No tested rejection proves every
 future improvement impossible.
 
-## Strata: incomplete speed evidence
+## Strata: historical single-session record and later HTTP evaluation
 
 ST1/ST2 have no eligible existing Q8_1 activation-conversion path under the
-selected arithmetic policy. Both ST3 cache-wait refinements pass native
-numerical/route equivalence, but neither has completed speed/adoption evidence.
-
-The first control returns 10.401232 / 12.199695 / 13.349245 tok/s; the first
-`group` refinement returns 10.446024 / 12.258107 / 13.373284 tok/s, ordered
-cold / retained / exact-prefix. This pair is incomplete: the candidate's
-ordinary close/restoration is unconfirmed, readback timing is pending and the
-final control is missing. These rates are **not a confirmed improvement** and
-are not combined with completed R1/P1 cohorts. See
+selected arithmetic policy. In the 2026-11-05 single-request session, both ST3
+cache-wait refinements passed native numerical/route equivalence (`group` first
+timing run `10.446024 / 12.258107 / 13.373284 tok/s` vs first control
+`10.401232 / 12.199695 / 13.349245 tok/s`, ordered cold / retained /
+exact-prefix), before transport was lost while collecting that candidate's
+ordinary-close receipt; see
 [interrupted validation](strata-validation-20261105.md).
+
+Both ST3 variants (`3b_st3_readback` and `3b_st3_group`) were subsequently
+evaluated end-to-end on dedicated Title `PPSA99191` in the December 2026 OpenAI
+API server campaign below, where both proved neutral against `2_prefix_reuse`
+and were not adopted.
 
 ## OpenAI API server optimization comparison (2026-12)
 

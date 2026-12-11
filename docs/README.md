@@ -8,11 +8,11 @@ their original scope; old "current" statements do not override
 
 | Guide | Contents |
 | --- | --- |
-| [Current status](project-status.md) | Selected configuration, unresolved session and remaining work |
-| [Performance and validation](performance.md) | Request conditions, matched rates, quality limits and decisions |
-| [Architecture](architecture.md) | SSD streaming, bounded cache, precision and ownership |
-| [Getting started](getting-started.md) | Host checks, acquisition, build inputs and reproduction limits |
-| [Application and monitor](application.md) | Session ownership, HTTP/SSE and browser/TV monitoring |
+| [Current status](project-status.md) | Selected configuration, OpenAI server baseline and remaining work |
+| [Performance and validation](performance.md) | Request conditions, 17-case HTTP suite, matched rates and decisions |
+| [Architecture](architecture.md) | SSD streaming, bounded expert/prefix caches, precision and ownership |
+| [Getting started](getting-started.md) | Host checks, acquisition, OpenAI server builder and reproduction limits |
+| [Application and monitor](application.md) | Headless OpenAI HTTP/SSE server, session ownership and monitoring |
 | [Dependencies and licenses](dependencies-and-licenses.md) | Pins, distribution boundaries and notices |
 
 ## Work on the source

@@ -6,9 +6,10 @@ inference runs on the console; the PC prepares data, builds the application
 and collects results.
 
 This research source repository includes a native Vulkan integration, a
-read-only monitor, a streaming HTTP interface and validation tools. Model
-weights, native executables, SDKs and private hardware captures are supplied
-separately. Start with the [documentation guide](docs/README.md).
+standalone headless **OpenAI-compatible HTTP/SSE server**, a read-only monitor
+and validation tools. Model weights, native executables, SDKs and private
+hardware captures are supplied separately. Start with the
+[documentation guide](docs/README.md).
 
 ## Project status
 
@@ -58,7 +59,28 @@ disabled, and private provenance inputs remain outside Git. See
 
 ## Measured performance
 
-The latest completed selected-profile comparison reports:
+### OpenAI-compatible HTTP/SSE server (`2b_all_hit_layer_fastpath`, 2026-12-12)
+
+On dedicated PS5 Title `PPSA99191` (`qwen3.8-flash-next`, `n_ctx = 2048`,
+17-request live HTTP suite with **17/17 exact greedy token parity** against
+the `2_prefix_reuse` control):
+
+| Workload regime | Prompt / reuse | Prefill | Decode rate / suite total |
+| --- | --- | ---: | ---: |
+| Cold application cache (`R0_cold`) | 67 tok (0 reused) | 6,519.8 ms | **9.937 tok/s** |
+| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | 2,567.2 / 14,097.0 ms | **12.105 / 11.182 tok/s** |
+| Exact-prefix checkpoint hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **28.8 / 30.3 ms** | **17.668 / 17.693 tok/s** |
+| Shared-prefix checkpoint hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,724.2 ms** | **11.716 tok/s** |
+| Single-turn 6-case mean / warm-exact mean | 6 single-turn cases | — | **13.383 / 15.692 tok/s** |
+| Interleaved 2-session multi-turn (4 follow-ups, 6 turns) | 876 / 1,344 follow-up tok reused | **24,278.4 ms** (-44.6%) | **12.117 tok/s** |
+| 761-token long-prefill shock (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok shock -> 49 / 50 tok | 39,950.9 ms (**19.05 tok/s**) | **11.865 / 12.875 tok/s** |
+| Full 17-request HTTP suite total | 17 requests | — | **157,679.6 ms** (-13.92%) |
+
+### Underlying R1 + P1 engine baseline (2026-11-02)
+
+Before the OpenAI HTTP/SSE server and multi-slot `ModelCheckpoint` layer, the
+underlying engine/driver selection (`R1 + P1`) reported the following matched
+short-task native validation means:
 
 | Request condition | Selected R1 + P1 decode rate |
 | --- | ---: |
@@ -66,24 +88,51 @@ The latest completed selected-profile comparison reports:
 | Retained expert weights, reset request state | **12.173 tok/s** |
 | Exact-prefix reuse | **13.218 tok/s** |
 
-These are matched means from short native validation requests, not a general
-benchmark or sustained-service guarantee. The primary metric is
+These cohorts are bounded validation measurements on one console, not a general
+benchmark or sustained-service guarantee. The primary decode metric is
 `(generated_tokens - 1) * 1000 / decode_ms`; prefill, TTFT and whole-request time
-are separate. The three cache conditions are not interchangeable.
+are separate, and cache conditions are not interchangeable. P1 improved cold
+decode by **2.704%** and retained decode by **0.649%** against its R1 control
+(**-0.357%** exact-prefix; percentages from separate controls must not be
+multiplied). See [performance and validation](docs/performance.md) for controls,
+numerical differences and rejected candidates.
 
-P1 improves cold decode by **2.704%** and retained decode by **0.649%** against
-its own R1 control. Exact-prefix changes by **-0.357%**, with no established
-prefix gain. R1 has a separate matched comparison; its percentages must not be
-multiplied into P1's. See [performance and validation](docs/performance.md) for
-controls, numerical differences and rejected candidates.
+## OpenAI-compatible HTTP/SSE interface
+
+The headless server runs without a DualSense controller or local chat UI
+(default port `8086`) and exposes standard OpenAI-compatible text endpoints:
+
+* `GET /health` — liveness, active `model`, `n_ctx`, `pid` and queue state
+* `GET /api/status` — `runtime.arm`, 6-slot `prefix_cache` and `expert_cache` counters
+* `GET /v1/models` — OpenAI model list (`qwen3.8-flash-next`)
+* `POST /v1/chat/completions` & `POST /v1/completions` — non-streaming JSON
+  (with `usage` and `timings`) and `stream: true` UTF-8-safe SSE chunks
+* `POST /api/cancel` — cooperative cancellation at a synchronous token boundary
+
+```bash
+curl http://<ps5-host>:8086/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3.8-flash-next",
+    "messages": [{"role": "user", "content": "Explain unified memory in one sentence."}],
+    "temperature": 0,
+    "max_tokens": 64,
+    "stream": false
+  }'
+```
+
+See [application and monitor](docs/application.md) for request queueing, SSE
+framing and builder contracts.
 
 ## How it works
 
 1. Authenticate and convert the pinned checkpoint on the PC.
 2. Keep complete text-model data on the console SSD and read actual expert
    misses into bounded, owned staging windows.
-3. Upload demanded experts to a bounded cache and execute the model through the
-   pinned llama.cpp/GGML Vulkan backend and PS5 driver.
+3. Upload demanded experts to a bounded 3,712-slot resident cache, reuse
+   canonical 32-token and `kpool`-aligned turn-end sequence checkpoints across
+   a 6-slot PS5 Direct-memory pool, and execute the model on a single worker
+   thread through the pinned llama.cpp/GGML Vulkan backend and PS5 driver.
 4. Preserve request ownership, output durability and positive resource
    completion before ordinary application close.
 
@@ -95,20 +144,23 @@ Activations and KV/recurrent state remain floating point. Read the
 
 ## Getting started
 
-For a fresh checkout, begin with the host-only policy checks. They use Python
-3.11+ and do not contact a console:
+For a fresh checkout, begin with the host-only policy and builder checks. They
+use Python 3.11+ and do not contact a console (optional C++20 host probes in
+`test_openai_api_server.py` run automatically when `clang++` is available and
+skip cleanly otherwise):
 
 ```powershell
 git clone https://github.com/akiba-tokyo-jp/PS5-Qwen-Flash-Next.git
 cd PS5-Qwen-Flash-Next
 python -B -m unittest discover -s tests -p test_development_policy.py -v
 python -B -m unittest discover -s tests -p test_driver_inputs.py -v
+python -B -m unittest discover -s tests -p test_openai_api_server.py -v
 ```
 
 [Getting started](docs/getting-started.md) describes checkpoint acquisition,
-engine sources, the Windows toolchain layout, the preview and native build
-boundaries. Tracked tools are not a one-command reproduction of the privately
-retained selected executable. Console execution requires its own current
+engine sources, the Windows toolchain layout, the preview, `build_openai_api_server.py`
+and native build boundaries. Tracked tools are not a one-command reproduction of
+privately retained provenance inputs. Console execution requires its own current
 prerequisites; committed deployment and execution flags remain off.
 
 ## Source and dependency pins
@@ -129,18 +181,18 @@ a newer driver revision is not automatically qualified.
 
 | Path | Purpose |
 | --- | --- |
-| [`native/app/`](native/app/) | Session, engine, cache, monitor and experimental providers |
+| [`native/app/`](native/app/) | Headless OpenAI HTTP/SSE server (`openai_server.h`, `qwen_api_optim.h`, `qwen_api_tail.inc`), session, engine, expert/prefix caches, route-capture/slot-map fast-paths and monitor |
 | [`native/qwen_flash_next/`](native/qwen_flash_next/) | Startup, identity, source and lifecycle contracts |
 | [`patches/llama/`](patches/llama/) | Patches to the pinned engine |
-| [`tools/`](tools/) | Preparation, build, analysis and scoped validation tools |
-| [`tests/`](tests/) | Host checks, API stubs and native test sources |
+| [`tools/`](tools/) | Preparation, `build_openai_api_server.py`, native builders, analysis and scoped validation tools |
+| [`tests/`](tests/) | Host policy, driver-input, OpenAI server builder and C++ contract tests |
 | [`config/`](config/) | Guarded defaults and recorded profile metadata |
 | [`web/`](web/) | Read-only browser monitor |
-| [`docs/`](docs/README.md) | Guides, results and dated research records |
+| [`docs/`](docs/README.md) | Maintained guides, benchmark dispositions and dated research records |
 
-`main` is the maintained source/documentation baseline. Remaining Strata work
-is tracked separately; see the [branch policy](docs/repository-maintenance.md).
-Experimental providers are not enabled merely by being present in the tree.
+`main` is the maintained source/documentation baseline; see the
+[branch policy](docs/repository-maintenance.md). Experimental providers are not
+enabled merely by being present in the tree.
 
 ## License and acknowledgments
 

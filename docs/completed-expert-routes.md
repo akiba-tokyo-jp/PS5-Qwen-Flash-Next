@@ -5,11 +5,16 @@ cache. It wraps the linked `ggml_backend_tensor_get_async` and
 `ggml_backend_synchronize` calls and delegates each original operation exactly
 once. It adds no GPU download, kernel, source read or routing decision.
 
-Only the existing cache's flattened `ffn_moe_topk` I32 input is eligible. The
-observer checks the original 10-expert selection, one to four causal tokens,
-48 ordered text layers, the same backend and producer, and both returned
-original calls before copying IDs into bounded CPU storage. Internal provider
-synchronization and synchronization on another thread cannot consume a sample.
+Only the existing cache's flattened `ffn_moe_topk` I32 input is eligible. When
+route capture is inactive (such as during steady-state OpenAI API serving in
+`2b_all_hit_layer_fastpath`), an atomic acquire flag (`observer_active`) in
+`native/app/completed_expert_routes.cpp` short-circuits both wrappers directly
+to the original backend providers without acquiring the capture mutex. When
+enabled, the observer checks the original 10-expert selection, one to four
+causal tokens, 48 ordered text layers, the same backend and producer, and both
+returned original calls before copying IDs into bounded CPU storage. Internal
+provider synchronization and synchronization on another thread cannot consume a
+sample.
 
 The private validation policy is opt-in and requires all five fields:
 
