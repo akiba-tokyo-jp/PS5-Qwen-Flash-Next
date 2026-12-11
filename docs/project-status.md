@@ -48,10 +48,14 @@ shared-prefix and interleaved multi-turn prefill/TTFT reductions plus ~11-13%
 decode throughput gains with **17/17** exact greedy token parity and clean
 in-place restart stability. Six Short-Tile shader and Strata `ST3` cache-wait
 variants, decode hot-expert freezing during long prefill
-(`1b_decode_expert_freeze`), and a zero-allocation 1-pass CPU greedy sampler
-(`2a2_direct_greedy_sampler`) were benchmarked on live HTTP workloads and
-excluded because none added consistent net speedup without regressions. See
-[performance](performance.md) and [application](application.md).
+(`1b_decode_expert_freeze`), a zero-allocation 1-pass CPU greedy sampler
+(`2a2_direct_greedy_sampler`), SSD next-layer relative-offset prefetch
+(`3a_relative_pread_prefetch`), cost-gated cache-only compact-rollback width-2
+speculative decode (`3b_cache_only_speculative`), and post-trunk `n_outputs = 0`
+short-circuit on non-final prefill chunks (`3c_zero_output_mid_prefill`) were
+benchmarked on live HTTP workloads and excluded because none added consistent
+net speedup with 17/17 exact greedy parity. See [performance](performance.md)
+and [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record
 

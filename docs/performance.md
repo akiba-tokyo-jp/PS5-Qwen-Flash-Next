@@ -111,8 +111,8 @@ and 2 (`2_prefix_reuse`) were retained from that nine-arm screen.
 Against the merged `2_prefix_reuse` baseline (`0_baseline` in this follow-up
 campaign), a 17-request HTTP benchmark covering single-turn regimes (6 cases),
 interleaved 2-session multi-turn dialogue (6 cases, 48 tokens/turn) and
-761-token long-prefill shock + decode recovery (5 cases) evaluated Stage 1 and
-Stage 2 server extensions:
+761-token long-prefill shock + decode recovery (5 cases) evaluated Stage 1,
+Stage 2 and Stage 3 server extensions:
 
 | Arm | Exact greedy parity | Single-turn mean / warm-exact decode | Multi-turn follow-up prefill / mean decode | Long-prefill shock (761 tok) rate / upload | Recovery decode (`LP3` / `LP4`) | Suite total | Disposition |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -122,6 +122,9 @@ Stage 2 server extensions:
 | `2a_light_stage_sync` | **17 / 17** | 13.277 / 15.531 tok/s | 24,238.9 ms / 12.111 tok/s | 19.06 tok/s / 50,394.6 MB | 11.917 / 12.850 tok/s | 158,106.0 ms | Adopted (Stage 2A) |
 | `2a2_direct_greedy_sampler` | 17 / 17 | 13.309 / 15.605 tok/s | 24,313.8 ms / 12.070 tok/s | 19.02 tok/s / 50,394.6 MB | 11.913 / 12.822 tok/s | 158,005.4 ms | Rejected (neutral) |
 | `2b_all_hit_layer_fastpath` | **17 / 17** | **13.383 / 15.692 tok/s** | **24,278.4 ms / 12.117 tok/s** | 19.05 tok/s / 50,394.6 MB | 11.865 / **12.875 tok/s** | **157,679.6 ms** | **Adopted (Stage 2B)** |
+| `3a_relative_pread_prefetch` | 17 / 17 | 13.296 / 15.613 tok/s | 24,345.2 ms / 12.084 tok/s | 18.95 tok/s / 50,394.6 MB | 11.894 / 12.847 tok/s | 158,308.7 ms | Rejected |
+| `3b_cache_only_speculative` | 11 / 17 | 13.542 / 16.081 tok/s | 24,452.3 ms / 12.005 tok/s | 19.08 tok/s / 50,285.6 MB | 11.576 / 12.607 tok/s | 159,267.0 ms | Rejected |
+| `3c_zero_output_mid_prefill` | 17 / 17 | 13.334 / 15.618 tok/s | 24,236.2 ms / 12.119 tok/s | 19.02 tok/s / 50,394.6 MB | 11.935 / 12.853 tok/s | 157,713.5 ms | Rejected (neutral) |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -151,7 +154,21 @@ six single-turn decode regimes (`R0` `9.889 -> 9.937`, `R1` `12.051 -> 12.105`,
 `R2` `17.569 -> 17.668`, `R3` `11.131 -> 11.182`, `R4` `17.628 -> 17.693`, `R5`
 `11.397 -> 11.716 tok/s`; warm/exact mean `+1.04%`) with **17/17** exact greedy
 parity. `2b_all_hit_layer_fastpath` is enabled in
-`tools/build_openai_api_server.py`.
+`tools/build_openai_api_server.py`. Three Stage 3 candidates were also tested
+and excluded: `3a_relative_pread_prefetch` speculatively queued same-rank
+next-layer expert offsets onto a background `pread` worker (51 predictions and
+0 hits across 138,770 SSD reads, **+629.1 ms** suite regression);
+`3b_cache_only_speculative` ran cost-gated cache-resident n-gram draft tokens
+through compact-rollback width-2 verification (30 / 40 accepted drafts, lifting
+`R2_exact_short` to **18.670 tok/s**, but width-2 evaluation perturbed
+cache-aware 1.5x residency ranking and hybrid Gated DeltaNet FP rounding to
+**11 / 17** parity while unaccepted width-2 misses regressed overall suite time
+by **+1,587.4 ms**, consistent with historical auxiliary ordinary MTP `S1`
+regressions of `-4.29%` to `-21.70%`); and `3c_zero_output_mid_prefill`
+short-circuited post-trunk `n_outputs = 0` on non-final 32-token prefill chunks
+with **17 / 17** parity, remaining neutral (**+33.9 ms / +0.02%**) because
+existing 1-row prefill logit cropping already bounds per-chunk Q8_0 LM-head
+projection to ~1.3 ms on PS5 GDDR6.
 
 ## New results
 

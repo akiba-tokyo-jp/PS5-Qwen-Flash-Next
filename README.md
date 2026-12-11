@@ -39,9 +39,17 @@ runtime baseline:
   variants proved neutral or slower than `2_prefix_reuse`; decode hot-expert
   freezing during long prefill (`1b_decode_expert_freeze`, up to 56 experts/layer)
   starved 32-token prefill batches (**19.00 to 15.64 tok/s**, **+16.14 GB** SSD
-  upload) for negligible recovery gain (**10.858 to 10.914 tok/s**); and a
+  upload) for negligible recovery gain (**10.858 to 10.914 tok/s**); a
   zero-allocation 1-pass F32 CPU greedy sampler (`2a2_direct_greedy_sampler`)
-  remained neutral within measurement noise (**-100.6 ms / -0.06%** overall).
+  and post-trunk `n_outputs = 0` short-circuit on non-final 32-token prefill
+  chunks (`3c_zero_output_mid_prefill`) remained neutral within measurement
+  noise (**-100.6 ms / -0.06%** and **+33.9 ms / +0.02%** overall); SSD
+  next-layer relative-offset prefetch (`3a_relative_pread_prefetch`, 0 hits
+  across 138,770 SSD reads) regressed suite total by **+629.1 ms**; and
+  cost-gated cache-only compact-rollback width-2 speculative decode
+  (`3b_cache_only_speculative`, 30/40 accepted drafts, `R2` **18.670 tok/s**)
+  drifted greedy parity (**11/17**) under hybrid Gated DeltaNet + cache-aware
+  residency ranking while regressing overall suite time by **+1,587.4 ms**.
 
 Committed execution and deployment flags in `config/development.json` remain
 disabled, and private provenance inputs remain outside Git. See
