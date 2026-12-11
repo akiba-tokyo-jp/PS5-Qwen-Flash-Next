@@ -112,7 +112,7 @@
                 qwen_app_reset_resident_expert_cache(&reset_st);
                 qwen_app_route_begin(14);
                 engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
-                engine->set_stage_observer(observed_inference_stage);
+                // Omit per-token stage observer (journal write+fsync and boundary memory probe) in steady-state API serving.
                 engine->set_gpu_boundaries(qwen_native_driver_begin, qwen_native_driver_complete,
                                            qwen_native_driver_retain, qwen_native_driver_checkpoint);
                 qwen_native_driver_complete();

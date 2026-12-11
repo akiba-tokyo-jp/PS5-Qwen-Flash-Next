@@ -18,17 +18,20 @@ HTTP/SSE server** (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
 (`qwen3.8-flash-next`, `n_ctx = 2048`) on top of the selected **R1 + P1**
 runtime baseline:
 
-* **Adopted (Stage 1, Stage 2 & Stage 1A multi-slot extension)**: single-worker
-  resident expert-cache retention with multi-token prefill logit cropping,
-  originally paired with dual-slot `ModelCheckpoint` prefix reuse
-  (`2_prefix_reuse`) and extended to a **6-slot PS5 Direct-memory prefix/turn-end
+* **Adopted (Stage 1, Stage 2, Stage 1A multi-slot & Stage 2A lightweight
+  stage sync)**: single-worker resident expert-cache retention with multi-token
+  prefill logit cropping, a **6-slot PS5 Direct-memory prefix/turn-end
   checkpoint cache with canonical 32-token boundary alignment**
-  (`1a_turn_end_multislot`). On the 6-case single-turn cohort, 246-token
-  exact-prefix prefill drops from **13,570.9 ms to 32.8–33.5 ms**, and on the
-  17-case single-turn / interleaved 2-session multi-turn / post-long-prefill
-  recovery suite with **17/17 exact greedy token parity**, multi-turn follow-up
-  prefill drops from **43,810.9 ms to 24,334.0 ms** (reused tokens **524/1,344
-  to 876/1,344**, total suite time **183,169.0 ms to 162,695.3 ms**).
+  (`1a_turn_end_multislot`), and **omission of per-token stage-journal
+  `write`/`fsync` + boundary-memory probes in steady-state API serving**
+  (`2a_light_stage_sync`). On the 17-case single-turn / interleaved 2-session
+  multi-turn / post-long-prefill recovery suite with **17/17 exact greedy token
+  parity**, multi-turn follow-up prefill drops from **43,810.9 ms to 24,238.9 ms**
+  (reused tokens **524/1,344 to 876/1,344**), single-turn mean decode rises from
+  **11.982 to 13.277 tok/s** (warm/exact mean **13.830 to 15.531 tok/s**;
+  multi-turn mean **10.987 to 12.111 tok/s**; post-long-prefill recovery
+  `LP3`/`LP4` **10.841 / 11.595 to 11.917 / 12.850 tok/s**), and total suite
+  time drops from **183,169.0 ms to 158,106.0 ms** (**-25,063.0 ms**).
 * **Evaluated and not adopted**: six Short-Tile shader (`1row`, `1or2`,
   2-module and 7-module) and Strata `ST3` cache-wait (`group`, `readback`)
   variants proved neutral or slower than `2_prefix_reuse`, and decode hot-expert

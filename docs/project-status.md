@@ -37,15 +37,18 @@ A standalone headless OpenAI-compatible HTTP/SSE server (`native/app/openai_serv
 `tools/build_openai_api_server.py`) was qualified on dedicated PS5 Title
 `PPSA99191` (`PS5 Qwen Flash Next`, fixed model `qwen3.8-flash-next`,
 `n_ctx = 2048`). Single-worker resident expert-cache retention with prefill
-logit cropping (Stage 1) and `ModelCheckpoint` sequence-state prefix reuse
+logit cropping (Stage 1), `ModelCheckpoint` sequence-state prefix reuse
 (Stage 2, `2_prefix_reuse`, extended on 2026-12-12 to the 6-slot canonical-32
-and `kpool`-aligned turn-end cache `1a_turn_end_multislot`) were adopted after
-demonstrating exact-prefix, shared-prefix and interleaved multi-turn prefill/TTFT
-reductions with **17/17** exact greedy token parity and clean in-place restart
-stability. Six Short-Tile shader and Strata `ST3` cache-wait variants, plus
-decode hot-expert freezing during long prefill (`1b_decode_expert_freeze`), were
-benchmarked on live HTTP workloads and excluded because none improved end-to-end
-performance without prefill regressions. See [performance](performance.md) and
+and `kpool`-aligned turn-end cache `1a_turn_end_multislot`), and lightweight
+steady-state stage synchronization omitting validation-only per-token stage
+journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`) were
+adopted after demonstrating exact-prefix, shared-prefix and interleaved
+multi-turn prefill/TTFT reductions plus ~10-12% decode throughput gains with
+**17/17** exact greedy token parity and clean in-place restart stability. Six
+Short-Tile shader and Strata `ST3` cache-wait variants, plus decode hot-expert
+freezing during long prefill (`1b_decode_expert_freeze`), were benchmarked on
+live HTTP workloads and excluded because none improved end-to-end performance
+without prefill regressions. See [performance](performance.md) and
 [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record

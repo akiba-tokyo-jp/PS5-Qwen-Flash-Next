@@ -72,7 +72,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "1a_turn_end_multislot"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "2a_light_stage_sync"', out_default)
+        self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         out = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail, arm_name="2_prefix_reuse")
 
         self.assertIn('#define QWEN_API_ARM_NAME "2_prefix_reuse"', out)
