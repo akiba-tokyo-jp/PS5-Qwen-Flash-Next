@@ -71,6 +71,8 @@ def find_host_clangxx() -> str | None:
 class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
+        self.assertIn('#define QWEN_API_ARM_NAME "1a_turn_end_multislot"', out_default)
         out = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail, arm_name="2_prefix_reuse")
 
         self.assertIn('#define QWEN_API_ARM_NAME "2_prefix_reuse"', out)
@@ -85,6 +87,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertNotIn('std::ifstream app_cfg("/app0/qwen-runtime/app.json")', out)
         self.assertIn("std::mutex runtime_status_mutex;", out)
         self.assertIn("StatusPublishGuard", out)
+        self.assertIn('"turn_end_captures"', out)
+        self.assertIn('"turn_end_hits"', out)
+        self.assertIn('"slot_count_valid"', out)
+        self.assertIn('"turn_slot_tokens"', out)
+        self.assertIn("prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live)", out)
         self.assertIn('openai_api_live_external_shader_integrity_bound', out)
         self.assertIn('v >= 256 && v <= 4096', out)
         self.assertNotIn('run_old_finite_campaign', out)
@@ -259,6 +266,130 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
             run_rel = subprocess.run([str(reloc_exe)], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(run_rel.returncode, 0, f"rc={run_rel.returncode} stderr={run_rel.stderr}")
+
+    def test_multislot_prefix_cache_host_contracts(self) -> None:
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "llama.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "using llama_token = int32_t;",
+                    "using llama_pos = int32_t;",
+                    "using llama_seq_id = int32_t;",
+                    "using ggml_backend_buffer_type_t = void *;",
+                    "constexpr llama_token LLAMA_TOKEN_NULL = -1;",
+                    "constexpr uint32_t LLAMA_STATE_SEQ_FLAGS_NONE = 0;",
+                    "struct llama_model {};",
+                    "struct llama_context {};",
+                    "struct llama_vocab {};",
+                    "struct llama_sampler {};",
+                    "struct llama_memory_i {};",
+                    "using llama_memory_t = llama_memory_i *;",
+                    "struct llama_token_data { llama_token id; float logit; float p; };",
+                    "struct llama_model_params {};",
+                    "struct llama_context_params {};",
+                    "enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE = 0 };",
+                    "int32_t llama_tokenize(const llama_vocab *, const char *, int32_t, llama_token *, int32_t, bool, bool);",
+                    "size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t);",
+                    "size_t llama_state_seq_get_data_ext(llama_context *, uint8_t *, size_t, llama_seq_id, uint32_t);",
+                    "size_t llama_state_seq_set_data_ext(llama_context *, const uint8_t *, size_t, llama_seq_id, uint32_t);",
+                    "int32_t llama_vocab_n_tokens(const llama_vocab *);",
+                    "llama_memory_t llama_get_memory(const llama_context *);",
+                    "llama_pos llama_memory_seq_pos_min(llama_memory_t, llama_seq_id);",
+                    "llama_pos llama_memory_seq_pos_max(llama_memory_t, llama_seq_id);",
+                    "void llama_memory_clear(llama_memory_t, bool);",
+                    "void llama_sampler_reset(llama_sampler *);",
+                    "void llama_synchronize(llama_context *);",
+                    "uint32_t llama_n_ctx(const llama_context *);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "llama-batch.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    '#include "llama.h"',
+                    "#include <vector>",
+                    "struct llama_batch_ext { std::vector<llama_token> tokens; };",
+                    "bool llama_batch_ext_set_output_logits(llama_batch_ext *, int32_t, bool);",
+                ]),
+                encoding="utf-8",
+            )
+            probe_cpp = tmp_path / "multislot_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    "#define QWEN_API_OPTIM_NO_WRAP 1",
+                    '#include "qwen_api_optim.h"',
+                    "int32_t llama_tokenize(const llama_vocab *, const char *, int32_t, llama_token *, int32_t, bool, bool) { return 0; }",
+                    "size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t) { return 0; }",
+                    "size_t llama_state_seq_get_data_ext(llama_context *, uint8_t *, size_t, llama_seq_id, uint32_t) { return 0; }",
+                    "size_t llama_state_seq_set_data_ext(llama_context *, const uint8_t *, size_t, llama_seq_id, uint32_t) { return 0; }",
+                    "int32_t llama_vocab_n_tokens(const llama_vocab *) { return 16; }",
+                    "llama_memory_t llama_get_memory(const llama_context *) { return nullptr; }",
+                    "llama_pos llama_memory_seq_pos_min(llama_memory_t, llama_seq_id) { return -1; }",
+                    "llama_pos llama_memory_seq_pos_max(llama_memory_t, llama_seq_id) { return -1; }",
+                    "void llama_memory_clear(llama_memory_t, bool) {}",
+                    "void llama_sampler_reset(llama_sampler *) {}",
+                    "void llama_synchronize(llama_context *) {}",
+                    "uint32_t llama_n_ctx(const llama_context *) { return 2048; }",
+                    "int main() {",
+                    "    static_assert(qwen_app::PrefixCacheHelper::kMaxSlots == 6);",
+                    "    if (qwen_app::PrefixCacheHelper::is_kpool_aligned(0)) return 1;",
+                    "    if (qwen_app::PrefixCacheHelper::is_kpool_aligned(33)) return 2;",
+                    "    if (!qwen_app::PrefixCacheHelper::is_kpool_aligned(32)) return 3;",
+                    "    qwen_api_opt::DirectBuffer small_buf;",
+                    "    if (small_buf.ensure(0)) return 4;",
+                    "    if (!small_buf.ensure(1024)) return 5;",
+                    "    if (small_buf.capacity() != (2u << 20)) return 6;",
+                    "    qwen_api_opt::DirectBuffer large_buf;",
+                    "    if (!large_buf.ensure(65u << 20)) return 7;",
+                    "    if (large_buf.capacity() != (176u << 20)) return 8;",
+                    "    qwen_app::PrefixCacheHelper cache;",
+                    "    cache.slots_[0].valid = true; cache.slots_[0].kind = 1; cache.slots_[0].last_used = 10; cache.slots_[0].tokens = {1, 2, 3, 4};",
+                    "    cache.slots_[1].valid = true; cache.slots_[1].kind = 1; cache.slots_[1].last_used = 25; cache.slots_[1].tokens = {1, 2, 3, 4, 5, 6, 7, 8};",
+                    "    cache.slots_[2].valid = true; cache.slots_[2].kind = 3; cache.slots_[2].last_used = 30; cache.slots_[2].tokens.resize(40, 7);",
+                    "    cache.active_full_idx_ = 1; cache.active_turn_idx_ = 2;",
+                    "    if (cache.valid_slot_count() != 3) return 9;",
+                    "    if (cache.latest_slot_tokens_of_kind(1) != 8) return 10;",
+                    "    if (cache.latest_slot_tokens_of_kind(3) != 40) return 11;",
+                    "    cache.slots_[2].invalidate();",
+                    "    if (cache.slots_[2].valid || cache.slots_[2].kind != 0 || cache.slots_[2].canonical_32) return 12;",
+                    "    cache.clear();",
+                    "    if (cache.valid_slot_count() != 0 || cache.active_full_idx_ != -1 || cache.active_turn_idx_ != -1) return 13;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "multislot_probe.exe"
+            r_cc = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    f"-I{tmp_path}",
+                    f"-I{ROOT / 'native/app'}",
+                    f"-I{ROOT / 'native/qwen_flash_next'}",
+                    str(probe_cpp),
+                    "-o",
+                    str(probe_exe),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
 
 
 if __name__ == "__main__":

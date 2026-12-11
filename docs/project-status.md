@@ -1,6 +1,6 @@
 # Project status
 
-Status date: **2026-12-07**. This is a source/evidence baseline, not a live
+Status date: **2026-12-12**. This is a source/evidence baseline, not a live
 console-health report.
 
 ## Established results
@@ -30,20 +30,22 @@ Their settings must not replace actual latest request observations. The lock
 file describes source pins and original preparation; deployment receipts describe
 later optimized profiles.
 
-## OpenAI-compatible server integration (2026-12-07)
+## OpenAI-compatible server integration (2026-12-07 to 2026-12-12)
 
 A standalone headless OpenAI-compatible HTTP/SSE server (`native/app/openai_server.h`,
 `native/app/qwen_api_optim.h`, `native/app/qwen_api_tail.inc` and
 `tools/build_openai_api_server.py`) was qualified on dedicated PS5 Title
 `PPSA99191` (`PS5 Qwen Flash Next`, fixed model `qwen3.8-flash-next`,
 `n_ctx = 2048`). Single-worker resident expert-cache retention with prefill
-logit cropping (Stage 1) and dual-slot `ModelCheckpoint` sequence-state prefix
-reuse (Stage 2, `2_prefix_reuse`) were adopted after demonstrating dramatic
-exact- and shared-prefix prefill/TTFT reductions with exact greedy token
-parity, plus clean in-place restart stability. Six Short-Tile shader and
-Strata `ST3` cache-wait variants (Stage 3) were benchmarked on the same HTTP
-workload and excluded because none achieved consistent net speedup over
-`2_prefix_reuse`. See [performance](performance.md) and
+logit cropping (Stage 1) and `ModelCheckpoint` sequence-state prefix reuse
+(Stage 2, `2_prefix_reuse`, extended on 2026-12-12 to the 6-slot canonical-32
+and `kpool`-aligned turn-end cache `1a_turn_end_multislot`) were adopted after
+demonstrating exact-prefix, shared-prefix and interleaved multi-turn prefill/TTFT
+reductions with **17/17** exact greedy token parity and clean in-place restart
+stability. Six Short-Tile shader and Strata `ST3` cache-wait variants, plus
+decode hot-expert freezing during long prefill (`1b_decode_expert_freeze`), were
+benchmarked on live HTTP workloads and excluded because none improved end-to-end
+performance without prefill regressions. See [performance](performance.md) and
 [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record

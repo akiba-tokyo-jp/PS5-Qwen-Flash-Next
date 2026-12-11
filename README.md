@@ -12,24 +12,30 @@ separately. Start with the [documentation guide](docs/README.md).
 
 ## Project status
 
-As of **2026-12-07**, the repository integrates a headless **OpenAI-compatible
+As of **2026-12-12**, the repository integrates a headless **OpenAI-compatible
 HTTP/SSE server** (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
 `tools/build_openai_api_server.py`) targeting dedicated PS5 Title `PPSA99191`
 (`qwen3.8-flash-next`, `n_ctx = 2048`) on top of the selected **R1 + P1**
 runtime baseline:
 
-* **Adopted (Stage 1 & Stage 2)**: single-worker resident expert-cache
-  retention with multi-token prefill logit cropping, plus dual-slot
-  `ModelCheckpoint` sequence-state prefix reuse (`2_prefix_reuse`). On the
-  6-case live HTTP server cohort with exact greedy token parity, 246-token
-  exact-prefix prefill drops from **13,570.9 ms to 32.8 ms** (wall **16,042.1 ms
-  to 2,091.6 ms**), and 241-token shared-prefix prefill (192 tokens reused)
-  drops from **13,496.5 ms to 2,724.6 ms** (wall **16,516.0 ms to 5,683.1 ms**).
-* **Evaluated and not adopted (Stage 3)**: six Short-Tile shader (`1row`,
-  `1or2`, 2-module and 7-module) and Strata `ST3` cache-wait (`group`,
-  `readback`) variants matched greedy outputs on the live server cohort without
-  consistent net speedup over `2_prefix_reuse`, so baseline shaders/cache wait
-  remain selected.
+* **Adopted (Stage 1, Stage 2 & Stage 1A multi-slot extension)**: single-worker
+  resident expert-cache retention with multi-token prefill logit cropping,
+  originally paired with dual-slot `ModelCheckpoint` prefix reuse
+  (`2_prefix_reuse`) and extended to a **6-slot PS5 Direct-memory prefix/turn-end
+  checkpoint cache with canonical 32-token boundary alignment**
+  (`1a_turn_end_multislot`). On the 6-case single-turn cohort, 246-token
+  exact-prefix prefill drops from **13,570.9 ms to 32.8–33.5 ms**, and on the
+  17-case single-turn / interleaved 2-session multi-turn / post-long-prefill
+  recovery suite with **17/17 exact greedy token parity**, multi-turn follow-up
+  prefill drops from **43,810.9 ms to 24,334.0 ms** (reused tokens **524/1,344
+  to 876/1,344**, total suite time **183,169.0 ms to 162,695.3 ms**).
+* **Evaluated and not adopted**: six Short-Tile shader (`1row`, `1or2`,
+  2-module and 7-module) and Strata `ST3` cache-wait (`group`, `readback`)
+  variants proved neutral or slower than `2_prefix_reuse`, and decode hot-expert
+  freezing during long prefill (`1b_decode_expert_freeze`, up to 56 experts/layer)
+  starved 32-token prefill batches (**19.00 to 15.64 tok/s**, **+16.14 GB** SSD
+  upload) for negligible recovery gain (**10.858 to 10.914 tok/s**), so baseline
+  shaders/cache wait and two-touch probation remain selected.
 
 Committed execution and deployment flags in `config/development.json` remain
 disabled, and private provenance inputs remain outside Git. See

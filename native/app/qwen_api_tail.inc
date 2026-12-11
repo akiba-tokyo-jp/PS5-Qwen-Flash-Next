@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-        // === PS5 Qwen OpenAI-Compatible API Server (Persistent Cache & Prefix Reuse) ===
+        // === PS5 Qwen OpenAI-Compatible API Server (Persistent Cache & Multi-Slot Turn-End Prefix Reuse) ===
         const auto * chat_template_ptr = llama_model_chat_template(model, nullptr);
         if (!chat_template_ptr || !*chat_template_ptr) {
             throw std::runtime_error("Original chat template required");
@@ -43,13 +43,17 @@
                 {"partial_hits", prefix_cache.stats.partial_hits},
                 {"misses", prefix_cache.stats.misses},
                 {"captures", prefix_cache.stats.captures},
+                {"turn_end_captures", prefix_cache.stats.turn_end_captures},
+                {"turn_end_hits", prefix_cache.stats.turn_end_hits},
                 {"total_reused_tokens", prefix_cache.stats.total_reused_tokens},
                 {"last_reused_tokens", prefix_cache.stats.last_reused_tokens},
                 {"last_hit_kind", prefix_cache.stats.last_hit_kind},
                 {"last_restore_ms", prefix_cache.stats.last_restore_ms},
                 {"last_capture_ms", prefix_cache.stats.last_capture_ms},
-                {"prefix_slot_tokens", prefix_cache.prefix_slot.valid ? prefix_cache.prefix_slot.tokens.size() : 0u},
-                {"full_slot_tokens", prefix_cache.full_slot.valid ? prefix_cache.full_slot.tokens.size() : 0u},
+                {"slot_count_valid", prefix_cache.valid_slot_count()},
+                {"prefix_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(1)},
+                {"full_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(2)},
+                {"turn_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(3)},
                 {"direct_mapped_bytes", prefix_cache.direct_mapped_bytes()},
                 {"flexible_mapped_bytes", 0u},
                 {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
@@ -151,6 +155,8 @@
             bool have_first_token = false;
             bool stopped_eos = false;
             bool stopped_cancel = false;
+            std::vector<llama_token> generated_ids;
+            generated_ids.reserve(max_out);
             for (std::uint32_t step = 0; step < max_out; ++step) {
                 if (job->cancelled.load() || job->disconnected.load()) {
                     stopped_cancel = true;
@@ -162,6 +168,7 @@
                     stopped_eos = true;
                     break;
                 }
+                generated_ids.push_back(tok.id);
                 ++job->metrics.generated_tokens;
                 if (!have_first_token) {
                     t_first_token = qwen_app::ProfileClock::now();
@@ -179,6 +186,9 @@
                     stopped_cancel = true;
                     break;
                 }
+            }
+            if (!stopped_cancel && !generated_ids.empty()) {
+                (void)prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live);
             }
             engine->finish();
             qwen_app_complete_predictive_expert();
