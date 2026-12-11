@@ -39,7 +39,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "1a_turn_end_multislot") -> str:
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "2a_light_stage_sync") -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -347,7 +347,7 @@ def main() -> None:
     parser.add_argument("--app-include", type=Path, default=ROOT / "native/app", help="native/app header directory")
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
-    parser.add_argument("--arm", default="1a_turn_end_multislot", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--arm", default="2a_light_stage_sync", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
