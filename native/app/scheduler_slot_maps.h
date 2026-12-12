@@ -10,6 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#include "vk_prefill_pipeline.h"
 
 namespace qwen_app {
 class SchedulerSlotMaps;
@@ -48,6 +49,10 @@ public:
         need(!scheduler_slot_map_owner && backend && !maps_.empty() &&
              maps_.size() <= 64 && capacity && capacity <= INT32_MAX,
              "One serialized bounded scheduler slot-map owner required");
+        if (const char * bname = ggml_backend_name(backend_);
+            bname && std::strncmp(bname, "Vulkan", 6) == 0) {
+            try_bind_vk_serialize_flag(backend_);
+        }
         for (auto * source : sources_) need(!source || (geometry(source) && source->data),
                                            "Complete owned CPU slot-map source required");
         ggml_init_params params{};

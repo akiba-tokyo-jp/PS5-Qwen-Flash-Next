@@ -72,9 +72,10 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "4c_request_scoped_gpu_boundary"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "r3b_prefill_pipelined_vk"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
+        self.assertIn('"vk_prefill_pipeline"', out_default)
         self.assertIn("engine->set_gpu_boundaries(noop_gpu_boundary, noop_gpu_boundary,", out_default)
         self.assertIn("request_gpu_boundary.complete();", out_default)
         out = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail, arm_name="2_prefix_reuse")
@@ -115,6 +116,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             p1_dir.mkdir()
             (app_inc / "system_memory.h").write_text("// base", encoding="utf-8")
             (p1_dir / "system_memory.h").write_text("// p1 override", encoding="utf-8")
+            (app_inc / "scheduler_slot_maps.h").write_text("// repo priority", encoding="utf-8")
+            (p1_dir / "scheduler_slot_maps.h").write_text("// stale p1 copy", encoding="utf-8")
             (p1_dir / "only_p1.h").write_text("// p1 only", encoding="utf-8")
 
             vfs_in = {
@@ -124,7 +127,12 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                         "type": "file",
                         "name": "C:/old/ws/PS5-Qwen-Flash-Next/native/app/device_buffer_budget.h",
                         "external-contents": str((p1_dir / "only_p1.h").resolve()),
-                    }
+                    },
+                    {
+                        "type": "file",
+                        "name": "C:/old/ws/PS5-Qwen-Flash-Next/native/app/scheduler_slot_maps.h",
+                        "external-contents": str((p1_dir / "scheduler_slot_maps.h").resolve()),
+                    },
                 ],
             }
             rewritten = builder.rewrite_vfs_overlay(vfs_in, app_inc, p1_dir)
@@ -133,6 +141,10 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             self.assertIn(f"{prefix}/device_buffer_budget.h", names)
             self.assertIn(f"{prefix}/system_memory.h", names)
             self.assertEqual(names[f"{prefix}/system_memory.h"], (p1_dir / "system_memory.h").resolve().as_posix())
+            self.assertEqual(
+                names[f"{prefix}/scheduler_slot_maps.h"],
+                (app_inc / "scheduler_slot_maps.h").resolve().as_posix(),
+            )
             self.assertNotIn(f"{prefix}/only_p1.h", names)
 
     def test_compile_and_link_command_rewrites(self) -> None:
@@ -472,6 +484,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors(ggml_context *, ggml_backend_t);",
                     "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t);",
                     "void ggml_backend_buffer_free(ggml_backend_buffer_t);",
+                    "const char * ggml_backend_name(ggml_backend_t);",
                     "void ggml_backend_tensor_set(ggml_tensor *, const void *, size_t, size_t);",
                     "void ggml_backend_tensor_set_async(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);",
                     "void ggml_backend_tensor_get(const ggml_tensor *, void *, size_t, size_t);",
@@ -506,6 +519,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "}",
                     "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t) { return g_dev.size(); }",
                     "void ggml_backend_buffer_free(ggml_backend_buffer_t) {}",
+                    "const char * ggml_backend_name(ggml_backend_t) { return \"MockCPU\"; }",
                     "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, size_t offs, size_t n) { std::memcpy((uint8_t *)t->data + offs, src, n); }",
                     "void ggml_backend_tensor_set_async(ggml_backend_t, ggml_tensor * t, const void * src, size_t offs, size_t n) { ++g_async_sets; std::memcpy((uint8_t *)t->data + offs, src, n); }",
                     "void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, size_t offs, size_t n) { std::memcpy(dst, (const uint8_t *)t->data + offs, n); }",
@@ -668,6 +682,100 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "-o",
                     str(probe_exe),
                 ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_vk_prefill_pipeline_canary_binding_and_raii_prefill_guard(self) -> None:
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+
+        optim_src = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        pg_start = optim_src.index("inline std::atomic<bool> in_prefill{false};")
+        pg_end = optim_src.index("inline std::uint64_t query_available_direct_bytes()", pg_start)
+        pg_code = optim_src[pg_start:pg_end]
+
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probe_cpp = tmp_path / "vk_prefill_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    '#include "vk_prefill_pipeline.h"',
+                    "#include <cstring>",
+                    "#include <stdexcept>",
+                    "namespace qwen_api_opt {",
+                    pg_code,
+                    "}",
+                    "int main() {",
+                    "    alignas(16) std::uint8_t fake_vk_dev[0x500]{};",
+                    "    alignas(16) std::uint8_t fake_ctx[0x40]{};",
+                    "    alignas(16) std::uint8_t fake_backend[0x100]{};",
+                    "    void * p_dev = fake_vk_dev;",
+                    "    void * p_ctx = fake_ctx;",
+                    "    std::memcpy(fake_ctx + 0x18, &p_dev, sizeof(p_dev));",
+                    "    std::memcpy(fake_backend + 0x90, &p_ctx, sizeof(p_ctx));",
+                    "    std::uint64_t bad_suballoc = 1024ULL;",
+                    "    std::uint32_t max_nodes = 1u;",
+                    "    fake_vk_dev[0x448] = 1u;",
+                    "    std::memcpy(fake_vk_dev + 0x390, &bad_suballoc, sizeof(bad_suballoc));",
+                    "    std::memcpy(fake_vk_dev + 0x3f4, &max_nodes, sizeof(max_nodes));",
+                    "    // 1. Suballocation-size canary mismatch must refuse binding.",
+                    "    qwen_app::try_bind_vk_serialize_flag(fake_backend);",
+                    "    if (qwen_app::g_vk_serialize_submissions_ptr.load() != nullptr) return 1;",
+                    "    // 2. max_nodes_per_submit canary mismatch must refuse binding.",
+                    "    std::uint64_t ok_suballoc = 2147483648ULL;",
+                    "    std::uint32_t bad_nodes = 256u;",
+                    "    std::memcpy(fake_vk_dev + 0x390, &ok_suballoc, sizeof(ok_suballoc));",
+                    "    std::memcpy(fake_vk_dev + 0x3f4, &bad_nodes, sizeof(bad_nodes));",
+                    "    qwen_app::try_bind_vk_serialize_flag(fake_backend);",
+                    "    if (qwen_app::g_vk_serialize_submissions_ptr.load() != nullptr) return 2;",
+                    "    // 2b. Third canary (serialize_submissions == 0) and null/misaligned pointers must refuse binding.",
+                    "    std::memcpy(fake_vk_dev + 0x3f4, &max_nodes, sizeof(max_nodes));",
+                    "    fake_vk_dev[0x448] = 0u;",
+                    "    qwen_app::try_bind_vk_serialize_flag(fake_backend);",
+                    "    if (qwen_app::g_vk_serialize_submissions_ptr.load() != nullptr) return 8;",
+                    "    fake_vk_dev[0x448] = 1u;",
+                    "    void * misaligned_dev = fake_vk_dev + 1;",
+                    "    std::memcpy(fake_ctx + 0x18, &misaligned_dev, sizeof(misaligned_dev));",
+                    "    qwen_app::try_bind_vk_serialize_flag(fake_backend);",
+                    "    if (qwen_app::g_vk_serialize_submissions_ptr.load() != nullptr) return 9;",
+                    "    void * null_ctx = nullptr;",
+                    "    std::memcpy(fake_backend + 0x90, &null_ctx, sizeof(null_ctx));",
+                    "    qwen_app::try_bind_vk_serialize_flag(fake_backend);",
+                    "    if (qwen_app::g_vk_serialize_submissions_ptr.load() != nullptr) return 10;",
+                    "    std::memcpy(fake_ctx + 0x18, &p_dev, sizeof(p_dev));",
+                    "    std::memcpy(fake_backend + 0x90, &p_ctx, sizeof(p_ctx));",
+                    "    // 3. Exact three-canary match binds flag.",
+                    "    qwen_app::try_bind_vk_serialize_flag(fake_backend);",
+                    "    if (qwen_app::g_vk_serialize_submissions_ptr.load() != fake_vk_dev + 0x448) return 3;",
+                    "    // 4. Small batch (<4 tokens) keeps serialize_submissions == 1.",
+                    "    { qwen_api_opt::PrefillGuard pg(2); if (fake_vk_dev[0x448] != 1u || !qwen_api_opt::in_prefill.load()) return 4; }",
+                    "    if (qwen_api_opt::in_prefill.load() || qwen_app::g_vk_prefill_pipelined_batches.load() != 0) return 5;",
+                    "    // 5. Multi-token batch (>=4) toggles to 0 and restores 1 even on exception unwinding.",
+                    "    try {",
+                    "        qwen_api_opt::PrefillGuard pg(32);",
+                    "        if (fake_vk_dev[0x448] != 0u || !qwen_api_opt::in_prefill.load()) return 6;",
+                    "        throw std::runtime_error(\"prefill_err\");",
+                    "    } catch (const std::runtime_error &) {}",
+                    "    if (fake_vk_dev[0x448] != 1u || qwen_api_opt::in_prefill.load() || qwen_app::g_vk_prefill_pipelined_batches.load() != 1) return 7;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "vk_prefill_probe.exe"
+            r_cc = subprocess.run(
+                [clangxx, "-std=c++20", f"-I{ROOT / 'native/app'}", str(probe_cpp), "-o", str(probe_exe)],
                 env=env,
                 capture_output=True,
                 text=True,

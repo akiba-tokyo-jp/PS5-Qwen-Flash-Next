@@ -2,11 +2,12 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`4c_request_scoped_gpu_boundary`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`r3b_prefill_pipelined_vk`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
-`2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary`). Results come
-from bounded native validation and 17-case HTTP cohorts on one PS5, not general
-answer-quality, >2048-context or sustained-service qualification.
+`2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
+`r3b_prefill_pipelined_vk`). Results come from bounded native validation and
+17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
+sustained-service qualification.
 
 ## Metric and conditions
 
@@ -39,7 +40,7 @@ S1's third condition was retained2, not exact-prefix.
 Each change has its own matched control. Multiplying their percentages would
 invent an unmeasured cumulative comparison. P1 establishes no exact-prefix gain.
 The README's underlying `R1 + P1` baseline table reports the P1 candidate means
-above alongside the later `4c_request_scoped_gpu_boundary` OpenAI HTTP suite.
+above alongside the later `r3b_prefill_pipelined_vk` OpenAI HTTP suite.
 
 The [complete report](native-performance-comparisons-20261102.md) and
 [JSON evidence](native-performance-comparisons-20261102.json) preserve cohort
@@ -113,13 +114,13 @@ cases (`R0_cold`, `R1_retained`, `R2_exact_short` at 44->32.1 ms prefill,
 `R3_long_retained`, `R4_long_exact`, `R5_long_shared_prefix`). Only Stages 1
 and 2 (`2_prefix_reuse`) were retained from that nine-arm screen.
 
-### Multi-slot turn-end checkpoint, lightweight stage-sync, all-hit layer fast-path and request-scoped GPU boundary extensions (2026-12-12)
+### Multi-slot turn-end checkpoint, lightweight stage-sync, all-hit layer fast-path, request-scoped GPU boundary and prefill-pipelined Vulkan extensions (2026-12-12)
 
 Against the merged `2_prefix_reuse` baseline (`0_baseline` in this follow-up
 campaign), a 17-request HTTP benchmark covering single-turn regimes (6 cases),
 interleaved 2-session multi-turn dialogue (6 cases, 48 tokens/turn) and
 761-token long-prefill shock + decode recovery (5 cases) evaluated Stage 1,
-Stage 2, Stage 3 and Stage 4 server extensions:
+Stage 2, Stage 3, Stage 4 and Phase R (driver/Vulkan pipeline) extensions:
 
 | Arm | Exact greedy parity | Single-turn mean / warm-exact decode | Multi-turn follow-up prefill / mean decode | Long-prefill shock (761 tok) rate / upload | Recovery decode (`LP3` / `LP4`) | Suite total | Disposition |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -134,9 +135,13 @@ Stage 2, Stage 3 and Stage 4 server extensions:
 | `3c_zero_output_mid_prefill` | 17 / 17 | 13.334 / 15.618 tok/s | 24,236.2 ms / 12.119 tok/s | 19.02 tok/s / 50,394.6 MB | 11.935 / 12.853 tok/s | 157,713.5 ms | Rejected (neutral) |
 | `4a_canonical_chain_multiturn` | 14 / 17 | 13.353 / 15.668 tok/s | 15,786.2 ms / 12.377 tok/s | 18.99 tok/s / 50,635.8 MB | 11.993 / 12.693 tok/s | 147,212.7 ms | Rejected |
 | `4b_moe_copy_hotpath` | 17 / 17 | 13.377 / 15.694 tok/s | 24,384.7 ms / 12.106 tok/s | 19.06 tok/s / 50,394.6 MB | 11.944 / 12.937 tok/s | 157,672.7 ms | Rejected (neutral) |
-| `4c_request_scoped_gpu_boundary` | **17 / 17** | **15.703 / 18.858 tok/s** | **24,031.3 ms / 13.938 tok/s** | **19.16 tok/s** / 50,394.6 MB | **13.639 / 14.874 tok/s** | **150,884.5 ms** | **Adopted (Stage 4C)** |
+| `4c_request_scoped_gpu_boundary` | **17 / 17** | 15.703 / 18.858 tok/s | 24,031.3 ms / 13.938 tok/s | 19.16 tok/s / 50,394.6 MB | 13.639 / 14.874 tok/s | 150,884.5 ms | Adopted (Stage 4C) |
 | `4d_prewarmed_lean_checkpoints` | 17 / 17 | 15.652 / 18.796 tok/s | 24,060.2 ms / 13.876 tok/s | 19.15 tok/s / 50,394.6 MB | 13.630 / 14.887 tok/s | 150,997.2 ms | Rejected (neutral) |
 | `4e_avx2_nt_expert_upload` | 17 / 17 | 15.544 / 18.715 tok/s | 24,453.4 ms / 13.712 tok/s | 18.88 tok/s / 50,394.6 MB | 13.431 / 14.678 tok/s | 153,020.3 ms | Rejected |
+| `r1a_winsys_wait_and_submit_fastpath` | 17 / 17 | 15.694 / 18.860 tok/s | 24,038.7 ms / 13.878 tok/s | 19.16 tok/s / 50,394.6 MB | 13.569 / 14.910 tok/s | 151,349.0 ms | Rejected (neutral) |
+| `r2_compiler_vector_half_recompute` | 17 / 17 | 15.701 / 18.895 tok/s | 24,074.3 ms / 13.906 tok/s | 19.16 tok/s / 50,394.6 MB | 13.616 / 14.986 tok/s | 150,860.6 ms | Rejected (neutral) |
+| `r3a_pipelined_vk_submissions` | 17 / 17 | 15.435 / 18.519 tok/s | 23,787.1 ms / 13.737 tok/s | 19.33 tok/s / 50,394.6 MB | 13.454 / 14.750 tok/s | 150,417.9 ms | Superseded by R3B |
+| `r3b_prefill_pipelined_vk` | **17 / 17** | **15.686 / 18.875 tok/s** | **23,794.7 ms** / **13.925 tok/s** | **19.30 tok/s** / 50,394.6 MB | **13.571 / 14.880 tok/s** | **149,883.7 ms** | **Adopted (Phase R3B)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -200,15 +205,37 @@ single-turn mean / warm-exact decode to **15.703 / 18.858 tok/s**, multi-turn
 mean decode to **13.938 tok/s**, post-shock recovery to **13.639 /
 14.874 tok/s**, and cutting suite total by another **-6,795.1 ms** to
 **150,884.5 ms** (**-32,284.5 ms / -17.63%** vs `0_baseline`).
-`4c_request_scoped_gpu_boundary` is enabled by default in
-`tools/build_openai_api_server.py`. Two post-4C screens were also evaluated and
-excluded: `4d_prewarmed_lean_checkpoints` pre-allocated all 6 Direct-memory
-checkpoint slots (1.22 GB) at startup (`R0_cold` prefill `6,467.0 ->
-6,424.3 ms`, **17 / 17** parity) but remained neutral overall (**+112.7 ms /
-+0.07%**); and `4e_avx2_nt_expert_upload` replaced >=256 KiB UMA `memcpy` expert
-uploads with AVX2 non-temporal `_mm256_stream_si256` + `_mm_sfence` stores
-(290,482 calls / 149.47 GB, **17 / 17** parity) and regressed suite total by
-**+2,135.9 ms (+1.42%)** relative to regular Write-Back `memcpy`.
+`4c_request_scoped_gpu_boundary` was superseded as the default builder arm by
+**`r3b_prefill_pipelined_vk`**. Two post-4C screens and two PS5 RADV/ACO driver
+rebuilds were first evaluated and excluded: `4d_prewarmed_lean_checkpoints`
+pre-allocated all 6 Direct-memory checkpoint slots (1.22 GB) at startup
+(`R0_cold` prefill `6,467.0 -> 6,424.3 ms`, **17 / 17** parity) but remained
+neutral overall (**+112.7 ms / +0.07%**); `4e_avx2_nt_expert_upload` replaced
+>=256 KiB UMA `memcpy` expert uploads with AVX2 non-temporal
+`_mm256_stream_si256` + `_mm_sfence` stores (290,482 calls / 149.47 GB,
+**17 / 17** parity) and regressed suite total by **+2,135.9 ms (+1.42%)**
+relative to regular Write-Back `memcpy`; `r1a_winsys_wait_and_submit_fastpath`
+recompiled PS5 winsys 32-pause spin polling, 2.5 ms spin + 50..200 us adaptive
+backoff, batch sync scan, stack submit plans and 2 MiB CS chunk reuse
+(**17 / 17** parity, **+464.6 ms** neutral); and
+`r2_compiler_vector_half_recompute` recompiled Mesa NIR vector half-select
+folding + ACO bounded two-use recompute (**17 / 17** parity, `R4` **21.681 tok/s**,
+**-23.8 ms / -0.016%** neutral). Unsetting `GGML_VK_SERIALIZE_SUBMISSIONS`
+globally (`r3a_pipelined_vk_submissions`, **17 / 17** parity) overlapped CPU
+command recording with GPU execution across 24,220 mid-graph FLOP splits and cut
+suite total by **-466.6 ms** (`LP2` prefill `39,721.2 -> 39,370.9 ms`), but
+re-enabled 30,759 `almost_ready` tail splits that slightly slowed 1-token decode
+(`21.634 -> 21.349 tok/s`). **`r3b_prefill_pipelined_vk`** (`native/app/vk_prefill_pipeline.h`
++ `PrefillGuard`) binds the three-canary-verified Vulkan `serialize_submissions`
+flag and toggles it to `false` strictly during multi-token (`>= 4`) prefill
+batches (69 pipelined batches across the 17-case suite) while keeping 1-token
+decode serialized, preserving **17 / 17** exact greedy parity, accelerating all
+15 non-exact prefills (`LP2` **39,422.2 ms / 19.30 tok/s**, `R3` **13,849.1 ms**,
+multi-turn follow-up **23,794.7 ms**), lifting `R4` exact decode to
+**21.693 tok/s** (warm/exact mean **18.875 tok/s**), and lowering suite total by
+another **-1,000.8 ms** to **149,883.7 ms** (**-33,285.3 ms / -18.17%** vs
+`0_baseline`). `r3b_prefill_pipelined_vk` is enabled by default in
+`tools/build_openai_api_server.py`.
 
 ## New results
 
