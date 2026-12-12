@@ -66,10 +66,12 @@ prefill batches to 1 output row, maintains a 6-slot PS5 Direct-memory
 `ModelCheckpoint` pool (1 GiB Direct reserve floor, 16 MiB large-snapshot
 granularity, canonical 32-token boundary and `kpool`-aligned turn-end snapshots),
 omits validation-only per-token stage journal `write`/`fsync` + boundary-memory
-probes during steady-state decode, and fast-paths inactive route-capture checks
-and all-cache-hit MoE layers (`2b_all_hit_layer_fastpath`). These mechanisms are
-distinct from unmerged experimental providers in `native/app/`. Complete
-numerical/route qualification is separate from observer-free timing.
+probes during steady-state decode, coalesces `DriverLifecycle`
+idle/retire/journal-`fsync` boundaries to once per HTTP request, and fast-paths
+inactive route-capture checks and all-cache-hit MoE layers
+(`4c_request_scoped_gpu_boundary`). These mechanisms are distinct from unmerged
+experimental providers in `native/app/`. Complete numerical/route qualification
+is separate from observer-free timing.
 
 ## Driver and frontend
 

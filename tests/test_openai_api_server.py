@@ -72,8 +72,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "2b_all_hit_layer_fastpath"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "4c_request_scoped_gpu_boundary"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
+        self.assertIn("struct RequestGpuBoundary", out_default)
+        self.assertIn("engine->set_gpu_boundaries(noop_gpu_boundary, noop_gpu_boundary,", out_default)
+        self.assertIn("request_gpu_boundary.complete();", out_default)
         out = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail, arm_name="2_prefix_reuse")
 
         self.assertIn('#define QWEN_API_ARM_NAME "2_prefix_reuse"', out)
