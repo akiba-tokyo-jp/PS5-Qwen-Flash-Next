@@ -141,8 +141,13 @@ Stage 2, Stage 3, Stage 4 and Phase R (driver/Vulkan pipeline) extensions:
 | `r1a_winsys_wait_and_submit_fastpath` | 17 / 17 | 15.694 / 18.860 tok/s | 24,038.7 ms / 13.878 tok/s | 19.16 tok/s / 50,394.6 MB | 13.569 / 14.910 tok/s | 151,349.0 ms | Rejected (neutral) |
 | `r2_compiler_vector_half_recompute` | 17 / 17 | 15.701 / 18.895 tok/s | 24,074.3 ms / 13.906 tok/s | 19.16 tok/s / 50,394.6 MB | 13.616 / 14.986 tok/s | 150,860.6 ms | Rejected (neutral) |
 | `r3a_pipelined_vk_submissions` | 17 / 17 | 15.435 / 18.519 tok/s | 23,787.1 ms / 13.737 tok/s | 19.33 tok/s / 50,394.6 MB | 13.454 / 14.750 tok/s | 150,417.9 ms | Superseded by R3B |
-| `r3b_prefill_pipelined_vk` | **17 / 17** | **15.686 / 18.875 tok/s** | **23,794.7 ms** / **13.925 tok/s** | **19.30 tok/s** / 50,394.6 MB | **13.571 / 14.880 tok/s** | **149,883.7 ms** | **Adopted (Phase R3B)** |
+| `r3b_prefill_pipelined_vk` | **17 / 17** | 15.686 / 18.875 tok/s | 23,794.7 ms / 13.925 tok/s | 19.30 tok/s / 50,394.6 MB | 13.571 / 14.880 tok/s | 149,883.7 ms | Adopted (Phase R3B) |
 | `r4_pigeonhole_kpool_turn_end` | 14 / 17 | 15.623 / 18.726 tok/s | 19,348.4 ms / 14.404 tok/s | 19.29 tok/s / 50,552.8 MB | 13.598 / 14.595 tok/s | 143,534.5 ms | Rejected |
+| `n1_fused_cpu_router_single_split` | 4 / 17 | 14.405 / 16.838 tok/s | 23,761.2 ms / 13.169 tok/s | 19.37 tok/s / 50,214.9 MB | 12.772 / 12.213 tok/s | 155,446.5 ms | Rejected |
+| `n1b_gpu_residency_rank_single_split` | 0 / 17 | 14.804 / 15.327 tok/s | 17,958.6 ms / 15.187 tok/s | 19.47 tok/s / 49,522.2 MB | 15.539 / 16.626 tok/s | 139,217.1 ms | Rejected |
+| `n2a_zero_copy_gpu_direct_preadv` | **17 / 17** | 15.786 / 18.915 tok/s | 19,343.6 ms / 14.082 tok/s | 23.91 tok/s / 50,394.6 MB | 13.796 / 15.077 tok/s | 128,830.9 ms | Superseded by N2B |
+| `n2b_qd8_zero_copy_gpu_direct_preadv` | **17 / 17** | **15.792 / 18.879 tok/s** | **18,100.6 ms** / **14.069 tok/s** | **25.59 tok/s** / 50,394.6 MB | **13.811 / 15.097 tok/s** | **123,125.0 ms** | **Adopted (Phase N2B)** |
+| `n2c_qd12_adaptive_zero_copy_preadv` | 17 / 17 | 15.752 / 18.889 tok/s | 18,217.9 ms / 14.033 tok/s | 25.40 tok/s / 50,394.6 MB | 13.721 / 15.032 tok/s | 124,066.3 ms | Superseded by N2B |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -235,8 +240,7 @@ decode serialized, preserving **17 / 17** exact greedy parity, accelerating all
 multi-turn follow-up **23,794.7 ms**), lifting `R4` exact decode to
 **21.693 tok/s** (warm/exact mean **18.875 tok/s**), and lowering suite total by
 another **-1,000.8 ms** to **149,883.7 ms** (**-33,285.3 ms / -18.17%** vs
-`0_baseline`). `r3b_prefill_pipelined_vk` is enabled by default in
-`tools/build_openai_api_server.py`. Finally, `r4_pigeonhole_kpool_turn_end`
+`0_baseline`), and `r4_pigeonhole_kpool_turn_end`
 forced `kpool` (4-token) alignment at turn end by advancing 0..3 deterministic
 ChatML boundary tokens and allowing cross-session non-canonical restores (firing
 `turn_end` hits at 252 and 336 tokens on `MT2`/`MT3` and lowering follow-up
@@ -245,7 +249,35 @@ drift truncated `MT3` generation from 48 to 6 tokens via premature EOS
 (**14 / 17** parity; its lower **19,348.4 ms** follow-up prefill and
 **143,534.5 ms** suite total partly reflect fewer `MT3` decode tokens and a
 shortened 461 -> 422-token `MT5` prompt) while adding +171.1..+299.9 ms
-request-total overhead on single-turn `R0`/`R3`/`R4`, so it was rejected.
+request-total overhead on single-turn `R0`/`R3`/`R4`, so it was rejected. Two
+router-split refinements (`n1_fused_cpu_router_single_split`, **4 / 17** parity,
+**155,446.5 ms**; `n1b_gpu_residency_rank_single_split`, **0 / 17** parity,
+exact-prefix `R2`/`R4` **16.130 / 15.721 tok/s**) were also screened and
+rejected: CPU top-k/weight custom ops added 96 GGML CPU threadpool wakeups/token
+and random reads from GPU Direct memory, while unlatched GPU residency multiplies
+extended the unfused router barrier chain before per-layer `slot_map` `copy()`
+boundaries and altered routes (artificially truncating `R5`/`MT3`/`MT5`).
+Building on `r3b_prefill_pipelined_vk`, **`n2b_qd8_zero_copy_gpu_direct_preadv`**
+(`native/app/direct_gpu_bundle_io.h`, `native/app/direct_gpu_bundle_io.inc`)
+reuses the 66 already-admitted read-only `O_DIRECT` full-bundle descriptors and
+8 MiB Direct read window (0 extra FDs, 0 extra Direct memory bytes) to dispatch
+all covered layer misses at once across an 8-worker (`QD = 8`, matching PS5's 8
+physical Zen 2 cores) zero-copy `preadv` scatter-DMA pool directly into
+two-canary-verified `HostVisible | HostCoherent | DeviceLocal` Vulkan cache
+banks (93,593 / 93,593 zero-copy bundle transfers, `errno == 0`), eliminating
+~143.8 GB of main-thread serial scratch-to-bank `memcpy`, 4-item batch drains,
+false 4 MiB file-prefix serialization, and ~280K per-bundle `fstat`/`sysctl`
+traps. `QD = 4` (`n2a_zero_copy_gpu_direct_preadv`, **17 / 17**, **128,830.9 ms**,
+`LP2` **23.91 tok/s**) and `QD = 12` (`n2c_qd12_adaptive_zero_copy_preadv`,
+**17 / 17**, **124,066.3 ms**, `LP2` **25.40 tok/s**, +941.3 ms SMT contention vs
+`QD = 8`) bracketed the **`QD = 8`** optimum (**`n2b_qd8_zero_copy_gpu_direct_preadv`**,
+enabled by default in `tools/build_openai_api_server.py`), which preserved
+**17 / 17** exact greedy parity, cut 761-token `LP2` prefill from **39,422.2 ms
+(19.30 tok/s) to 29,740.9 ms (25.59 tok/s, +32.59%)**, reduced multi-turn
+follow-up prefill from **23,794.7 to 18,100.6 ms**, lifted decode across Cohort A
+(**15.792 tok/s**), Cohort B (**14.069 tok/s**) and Cohort C recovery (**13.811 /
+15.097 tok/s**), and lowered 17-case suite total by **-26,758.7 ms** vs `r3b` to
+**123,125.0 ms** (**-60,044.0 ms / -32.78%** vs `0_baseline`).
 
 ## New results
 

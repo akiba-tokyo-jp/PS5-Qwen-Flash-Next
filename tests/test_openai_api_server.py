@@ -72,10 +72,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "r3b_prefill_pipelined_vk"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "n2b_qd8_zero_copy_gpu_direct_preadv"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
         self.assertIn('"vk_prefill_pipeline"', out_default)
+        self.assertIn('"direct_bundle_io"', out_default)
         self.assertIn("engine->set_gpu_boundaries(noop_gpu_boundary, noop_gpu_boundary,", out_default)
         self.assertIn("request_gpu_boundary.complete();", out_default)
         out = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail, arm_name="2_prefix_reuse")
@@ -203,6 +204,9 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             cache_obj=Path("D:/out/cache.o"),
         )
         self.assertIn("--wrap=llama_process", ld)
+        self.assertIn("--wrap=open", ld)
+        self.assertIn("--wrap=close", ld)
+        self.assertIn("--wrap=pread", ld)
         self.assertNotIn("--wrap=llama_sampler_apply", ld)
         self.assertNotIn("--wrap=llama_sampler_sample", ld)
         self.assertFalse(any("cold-selector.o" in item for item in ld))
@@ -231,6 +235,37 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn("try_skip_unchanged(backend,unsigned(il),src,dst)", out)
         with self.assertRaises(ValueError):
             builder.transform_cache_all_hit_fastpath(synthetic_cache.replace("size_t advice = 0;", "size_t bad = 0;"))
+
+        synthetic_bundle_cache = NL.join([
+            '#include "scheduler_slot_maps.h"',
+            "            struct Group{Upload*upload;std::array<int,5>slots{};};",
+            "            std::array<size_t,320>selected{};size_t chosen=0;",
+            "            for(size_t i=0;i<fills.size();++i)if(qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[i].expert))>=0)selected[chosen++]=i;",
+            "            std::sort(selected.begin(),selected.begin()+chosen,[&](size_t a,size_t b){return qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[a].expert))<qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[b].expert));});",
+            "            for(size_t cursor=0;cursor<chosen;){",
+            "                Group group{&upload,{}};std::array<unsigned,5>experts{};",
+            "                const unsigned count=unsigned(std::min<size_t>(5,chosen-cursor));",
+            "                for(unsigned j=0;j<count;++j){const auto i=selected[cursor+j];experts[j]=unsigned(fills[i].expert);group.slots[j]=fills[i].slot;}",
+            "                const auto n=qwen_app_try_Q2_bundle_group(unsigned(il),experts.data(),count,&group,",
+            "                    [](void*opaque,unsigned item,unsigned role,const void*source,std::size_t size){",
+            '                        if(item>=5)throw std::runtime_error("Bundle group destination index is unowned");',
+            "                        auto&group=*static_cast<Group*>(opaque);auto&u=*group.upload;u.slot=group.slots[item];if(role>2||u.slot<0||u.slot>=int(output_Q8_selected_slots))",
+            '                            throw std::runtime_error("Bundle destination slot is unowned");',
+            "                        auto*bank=u.banks[role];const auto offset=size_t(u.slot)*bank->nb[2]+u.residues[role];",
+            "                        if(offset>ggml_nbytes(bank)||size>ggml_nbytes(bank)-offset)",
+            '                            throw std::runtime_error("Bundle destination exceeds its owned bank");',
+            "                        ggml_backend_tensor_set(bank,source,offset,size);",
+            "",
+            "                    });",
+            '                if(!n||n>count)throw std::runtime_error("Bundle group completion count differs");',
+            "                for(unsigned j=0;j<n;++j){delivered[selected[cursor+j]]=true;bytes+=1536000;}cursor+=n;",
+            "            }",
+        ])
+        out_dio = builder.transform_cache_direct_bundle_io(synthetic_bundle_cache)
+        self.assertIn('#include "direct_gpu_bundle_io.inc"', out_dio)
+        self.assertIn("g_direct_bundle_pool.execute_batch", out_dio)
+        with self.assertRaises(ValueError):
+            builder.transform_cache_direct_bundle_io(synthetic_bundle_cache.replace("Group{", "Broken{"))
 
     def test_model_identity_namespace_default_and_relocated_ctime_modes(self) -> None:
         clangxx = find_host_clangxx()
@@ -774,6 +809,153 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                 encoding="utf-8",
             )
             probe_exe = tmp_path / "vk_prefill_probe.exe"
+            r_cc = subprocess.run(
+                [clangxx, "-std=c++20", f"-I{ROOT / 'native/app'}", str(probe_cpp), "-o", str(probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_direct_gpu_bundle_io_host_contracts(self) -> None:
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probe_cpp = tmp_path / "direct_bundle_io_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "#include <cstring>",
+                    "#include <memory>",
+                    "#include <vector>",
+                    "struct ggml_backend_buffer;",
+                    "struct ggml_tensor {",
+                    "    ggml_tensor * view_src = nullptr;",
+                    "    std::size_t view_offs = 0;",
+                    "    ggml_backend_buffer * buffer = nullptr;",
+                    "    void * data = nullptr;",
+                    "    std::size_t nbytes = 0;",
+                    "};",
+                    "static const char * g_mock_buf_name = \"Vulkan0\";",
+                    "static bool g_tamper_canary = false;",
+                    "static std::uint8_t * g_backing_mem = nullptr;",
+                    "const char * ggml_backend_buffer_name(ggml_backend_buffer *) { return g_mock_buf_name; }",
+                    "std::size_t ggml_nbytes(const ggml_tensor * t) { return t->nbytes; }",
+                    "void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, std::size_t off, std::size_t sz) {",
+                    "    const auto t_off = reinterpret_cast<std::uintptr_t>(t->data) - 0x1000u;",
+                    "    std::memcpy(dst, g_backing_mem + t_off + off, sz);",
+                    "}",
+                    "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, std::size_t off, std::size_t sz) {",
+                    "    const auto t_off = reinterpret_cast<std::uintptr_t>(t->data) - 0x1000u;",
+                    "    std::memcpy(g_backing_mem + t_off + off, src, sz);",
+                    "    if (g_tamper_canary && *static_cast<const std::uint8_t *>(src) != 0x42u) g_backing_mem[t_off + off] ^= 0xffu;",
+                    "}",
+                    '#include "direct_gpu_bundle_io.inc"',
+                    "static int g_next_fake_fd = 10;",
+                    "static bool g_reject_preadv = false;",
+                    "extern \"C\" int __real_open(const char *, int, ...) { return g_next_fake_fd++; }",
+                    "extern \"C\" int __real_close(int) { return 0; }",
+                    "extern \"C\" ssize_t __real_pread(int fd, void * buf, std::size_t nbyte, qwen_io_off_t offset) {",
+                    "    auto * dst = static_cast<std::uint8_t *>(buf);",
+                    "    const std::uint8_t tag = static_cast<std::uint8_t>((fd & 0x0f) ^ ((offset / 1540096) & 0xff));",
+                    "    std::memset(dst, tag, nbyte);",
+                    "    return static_cast<ssize_t>(nbyte);",
+                    "}",
+                    "#if !defined(__unix__) && !defined(__APPLE__)",
+                    "extern \"C\" ssize_t qwen_host_preadv(int fd, const struct iovec * iov, int iovcnt, qwen_io_off_t offset) {",
+                    "    if (g_reject_preadv) { errno = EINVAL; return -1; }",
+                    "    ssize_t total = 0;",
+                    "    for (int i = 0; i < iovcnt; ++i) {",
+                    "        const std::uint8_t tag = static_cast<std::uint8_t>(((fd + i) & 0xff) ^ ((offset / 1540096) & 0xff));",
+                    "        std::memset(iov[i].iov_base, tag, iov[i].iov_len);",
+                    "        total += static_cast<ssize_t>(iov[i].iov_len);",
+                    "    }",
+                    "    return total;",
+                    "}",
+                    "#endif",
+                    "int main() {",
+                    "    // 1. First O_DIRECT open is retained across temporary second open + close.",
+                    "    const int fd0_a = __wrap_open(\"/app0/qwen-full-bundles-abc/part-000.bin\", O_DIRECT);",
+                    "    const int fd0_b = __wrap_open(\"/app0/qwen-full-bundles-abc/part-000.bin\", O_DIRECT);",
+                    "    __wrap_close(fd0_b);",
+                    "    std::vector<std::uint8_t> win_alloc((8u << 20) + 16384u, 0);",
+                    "    auto * shared_win = reinterpret_cast<std::uint8_t *>((reinterpret_cast<std::uintptr_t>(win_alloc.data()) + 16383u) & ~std::uintptr_t(16383u));",
+                    "    __wrap_pread(fd0_a, shared_win, 16384u, 0);",
+                    "    QwenDirectBundleIoStats st{};",
+                    "    qwen_direct_bundle_io_stats(&st);",
+                    "    if (st.captured_fds != 1u || !st.has_shared_window) return 1;",
+                    "    // 2. Bank canary validation: non-Vulkan, missing HostVisible, and tampered canary must fail closed.",
+                    "    std::vector<std::uint8_t> backing(32u << 20, 0x42u);",
+                    "    g_backing_mem = backing.data();",
+                    "    auto dev_buf = std::make_shared<VkBufferStructPrefixMirror>();",
+                    "    dev_buf->memory_property_flags = 0x7u;",
+                    "    dev_buf->ptr = backing.data();",
+                    "    dev_buf->size = backing.size();",
+                    "    VkBufferContextPrefixMirror vk_bctx{{}, dev_buf};",
+                    "    GgmlBackendBufferPrefixMirror raw_buf{};",
+                    "    raw_buf.context = &vk_bctx;",
+                    "    raw_buf.size = backing.size();",
+                    "    ggml_tensor bank{};",
+                    "    bank.buffer = reinterpret_cast<ggml_backend_buffer *>(&raw_buf);",
+                    "    bank.data = reinterpret_cast<void *>(static_cast<std::uintptr_t>(0x1000u + 4096u));",
+                    "    bank.nbytes = 24u << 20;",
+                    "    g_mock_buf_name = \"CPU\";",
+                    "    if (resolve_vk_direct_bank_base(&bank, nullptr) != nullptr) return 2;",
+                    "    g_mock_buf_name = \"Vulkan0\";",
+                    "    dev_buf->memory_property_flags = 0x1u;",
+                    "    if (resolve_vk_direct_bank_base(&bank, nullptr) != nullptr) return 3;",
+                    "    dev_buf->memory_property_flags = 0x7u;",
+                    "    g_tamper_canary = true;",
+                    "    if (resolve_vk_direct_bank_base(&bank, nullptr) != nullptr) return 4;",
+                    "    g_tamper_canary = false;",
+                    "    std::size_t avail = 0;",
+                    "    std::uint8_t * base = resolve_vk_direct_bank_base(&bank, &avail);",
+                    "    if (base != backing.data() + 4096u || avail != bank.nbytes) return 5;",
+                    "    if (base[bank.nbytes - 16u] != 0x42u) return 6; // Sentinel tail restored.",
+                    "    // 3. Single-item and 16-item QD=8 concurrent zero-copy preadv scatter.",
+                    "    std::vector<std::uint8_t> d0(16 * 537600u), d1(16 * 537600u), d2(16 * 460800u);",
+                    "    DirectBundleJob jobs[16]{};",
+                    "    for (unsigned i = 0; i < 16; ++i) {",
+                    "        jobs[i] = { fd0_a, int(i), std::uint64_t(i) * 1540096ULL,",
+                    "                    d0.data() + i * 537600u, d1.data() + i * 537600u, d2.data() + i * 460800u };",
+                    "    }",
+                    "    if (!g_direct_bundle_pool.execute_batch(jobs, 1, shared_win)) return 7;",
+                    "    if (!g_direct_bundle_pool.execute_batch(jobs, 16, shared_win)) return 8;",
+                    "    for (unsigned i = 0; i < 16; ++i) {",
+                    "        const std::uint8_t t0 = static_cast<std::uint8_t>((fd0_a & 0xff) ^ i);",
+                    "        const std::uint8_t t1 = static_cast<std::uint8_t>(((fd0_a + 1) & 0xff) ^ i);",
+                    "        const std::uint8_t t2 = static_cast<std::uint8_t>(((fd0_a + 2) & 0xff) ^ i);",
+                    "        if (d0[i * 537600u] != t0 || d1[i * 537600u + 537599u] != t1 || d2[i * 460800u + 460799u] != t2) return 9;",
+                    "    }",
+                    "    qwen_direct_bundle_io_stats(&st);",
+                    "    if (st.preadv_zero_copy_bundles != 17u || st.batches != 2u || !st.bank_ptrs_verified) return 10;",
+                    "    // 3b. Fallback pread+lease path when preadv is rejected (mode 3, lanes 0..3 complete batch).",
+                    "    g_reject_preadv = true;",
+                    "    g_direct_bundle_preadv_mode.store(3, std::memory_order_relaxed);",
+                    "    if (!g_direct_bundle_pool.execute_batch(jobs, 8, shared_win)) return 12;",
+                    "    qwen_direct_bundle_io_stats(&st);",
+                    "    if (st.worker_parallel_bundles != 8u || st.batches != 3u) return 13;",
+                    "    // 4. Closing the persistent FD clears captured_fds.",
+                    "    __wrap_close(fd0_a);",
+                    "    qwen_direct_bundle_io_stats(&st);",
+                    "    if (st.captured_fds != 0u) return 11;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "direct_bundle_io_probe.exe"
             r_cc = subprocess.run(
                 [clangxx, "-std=c++20", f"-I{ROOT / 'native/app'}", str(probe_cpp), "-o", str(probe_exe)],
                 env=env,

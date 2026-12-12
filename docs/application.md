@@ -44,7 +44,11 @@ idle/epoch-retirement/journal-`fsync` boundaries to one RAII
 `RequestGpuBoundary` per HTTP request (preserving immediate
 `qwen_native_driver_retain` fault protection), pipelines Vulkan submissions
 during multi-token (`>= 4`) prefill batches while keeping 1-token decode
-serialized (`native/app/vk_prefill_pipeline.h`), bypasses inactive route-capture
+serialized (`native/app/vk_prefill_pipeline.h`), dispatches layer-wide QD=8
+zero-copy `O_DIRECT` `preadv` scatter DMA directly from the admitted bundle
+descriptors into two-canary-verified `HostVisible | HostCoherent | DeviceLocal`
+Vulkan expert-cache banks (`native/app/direct_gpu_bundle_io.h`,
+`native/app/direct_gpu_bundle_io.inc`), bypasses inactive route-capture
 mutex locks in `completed_expert_routes.cpp`, and skips MoE miss-delivery
 scaffolding and 512-entry slot-map rescans on all-cache-hit layers while
 retaining startup and HTTP lifecycle stage reporting. Startup guards
@@ -100,13 +104,14 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`r3b_prefill_pipelined_vk`) from retained native provenance receipts
+`n2b_qd8_zero_copy_gpu_direct_preadv`) from retained native provenance receipts
 without contacting a console (`PS5_operations: 0`). It compiles the server entry,
 recompiles `native/app/completed_expert_routes.cpp` (lock-free inactive bypass)
-and the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged`), verifies
-defined external symbol parity and 673 lossless driver tables, and emits a build
-receipt outside the repository. Both builders require the selected Windows
-toolchain, SDK and pinned upstream source; see
+and the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged` + QD=8
+zero-copy `preadv` GPU Direct bank scatter DMA), verifies defined external symbol
+parity and 673 lossless driver tables, and emits a build receipt outside the
+repository. Both builders require the selected Windows toolchain, SDK and pinned
+upstream source; see
 [getting started](getting-started.md) for parameterized commands.
 
 Native linking connects the actual allocator/lifecycle/static-dispatch provider.

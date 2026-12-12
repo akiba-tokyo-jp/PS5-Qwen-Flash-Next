@@ -63,6 +63,20 @@
                 {"bound", qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_relaxed) != nullptr},
                 {"pipelined_batches", qwen_app::g_vk_prefill_pipelined_batches.load(std::memory_order_relaxed)}
             };
+            {
+                QwenDirectBundleIoStats dios{};
+                qwen_direct_bundle_io_stats(&dios);
+                ex["direct_bundle_io"] = {
+                    {"batches", dios.batches},
+                    {"preadv_zero_copy_bundles", dios.preadv_zero_copy_bundles},
+                    {"worker_parallel_bundles", dios.worker_parallel_bundles},
+                    {"fallback_bundles", dios.fallback_bundles},
+                    {"first_preadv_errno", dios.first_preadv_errno},
+                    {"captured_fds", dios.captured_fds},
+                    {"has_shared_window", dios.has_shared_window},
+                    {"bank_ptrs_verified", dios.bank_ptrs_verified}
+                };
+            }
             if (engine) {
                 if (const auto c = engine->expert_cache_metrics()) {
                     ex["expert_cache"] = {{"hits", c->hits}, {"misses", c->misses},
