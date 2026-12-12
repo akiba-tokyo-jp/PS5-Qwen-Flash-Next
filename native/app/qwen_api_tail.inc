@@ -64,6 +64,14 @@
                 {"pipelined_batches", qwen_app::g_vk_prefill_pipelined_batches.load(std::memory_order_relaxed)}
             };
             {
+                std::uint64_t ple_precast = 0, ple_joined = 0;
+                qwen_ple_fusion_stats(&ple_precast, &ple_joined);
+                ex["ple_fusion"] = {
+                    {"precast_graph_hits", ple_precast},
+                    {"joined_kv_graph_hits", ple_joined}
+                };
+            }
+            {
                 QwenDirectBundleIoStats dios{};
                 qwen_direct_bundle_io_stats(&dios);
                 ex["direct_bundle_io"] = {

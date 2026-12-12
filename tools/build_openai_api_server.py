@@ -39,7 +39,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "n2b_qd8_zero_copy_gpu_direct_preadv") -> str:
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "n4b_ple_precast_and_joined_kv_fusion") -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -158,8 +158,10 @@ def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str
         "                }",
         "            }",
         "        } catch (...) {}",
-        "        context = llama_init_from_model(model, qwen_app::streaming_context_params(",
-        "            configured_n_ctx, cache_bytes, prefill_tokens));",
+        "        auto ctx_params = qwen_app::streaming_context_params(",
+        "            configured_n_ctx, cache_bytes, prefill_tokens);",
+        "        ctx_params.n_rs_seq = 0;",
+        "        context = llama_init_from_model(model, ctx_params);",
     ])
     head = _require_replace(head, old_ctx, new_ctx, "configurable_context_tokens")
 
@@ -311,6 +313,7 @@ def build_link_command(
     identities_obj: Path | None = None,
     capture_obj: Path | None = None,
     cache_obj: Path | None = None,
+    model_graph_obj: Path | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
     ld: list[str] = []
@@ -348,6 +351,9 @@ def build_link_command(
             continue
         if cache_obj is not None and ("9ff5e9628df23bea-cache.o" in arg or "9ff5e9628df23bea-cache.o" in resolved):
             ld.append(str(cache_obj))
+            continue
+        if model_graph_obj is not None and ("P1-bd7f0537af692d66-model_graph.o" in arg or "P1-bd7f0537af692d66-model_graph.o" in resolved):
+            ld.append(str(model_graph_obj))
             continue
         ld.append(resolved)
     if "--wrap=llama_process" not in ld:
@@ -472,6 +478,122 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
                 for(unsigned j=0;j<n;++j){delivered[fallback_sel[cursor+j]]=true;bytes+=1536000;g_direct_bundle_fallback.fetch_add(1,std::memory_order_relaxed);}cursor+=n;
             }"""
     return _require_replace(out, old_bundle_loop, new_bundle_loop, "cache_direct_bundle_io_loop")
+
+
+def transform_model_graph_ple_fusion(post_trunk_text: str) -> str:
+    """Pre-transpose/pre-cast immutable PLE conv1d tap weights to F32 and fuse 1-token adjacent ple_key+ple_value matvecs."""
+    out = _require_replace(
+        post_trunk_text,
+        "ggml_tensor * llama_model_qwen4exp::graph::build_ple(",
+        '#include "ple_precast_fusion.inc"\nggml_tensor * llama_model_qwen4exp::graph::build_ple(',
+        "ple_precast_fusion_include",
+    )
+    old_ple_kv = "\n".join([
+        "    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);",
+        "    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);",
+    ])
+    new_ple_kv = "\n".join([
+        "    ggml_tensor * key   = nullptr;",
+        "    ggml_tensor * value = nullptr;",
+        "    ggml_tensor * w_pk  = model.layers[il].ple_key;",
+        "    ggml_tensor * w_pv  = model.layers[il].ple_value;",
+        "    if (n_tokens == 1 && w_pk && w_pv && w_pk->type == GGML_TYPE_Q8_0 && w_pv->type == w_pk->type &&",
+        "        w_pk->buffer && w_pk->buffer == w_pv->buffer && w_pk->data && w_pv->data &&",
+        "        ggml_is_contiguous(w_pk) && ggml_is_contiguous(w_pv) &&",
+        "        w_pk->ne[0] == w_pv->ne[0] && w_pk->ne[2] == 1 && w_pk->ne[3] == 1 &&",
+        "        w_pv->ne[2] == 1 && w_pv->ne[3] == 1 &&",
+        "        loras->empty() && (!hdmd || (!hdmd->rot.count(w_pk) && !hdmd->rot.count(w_pv)))) {",
+        "        const auto pk_addr = reinterpret_cast<std::uintptr_t>(w_pk->data);",
+        "        const auto base_addr = reinterpret_cast<std::uintptr_t>(ggml_backend_buffer_get_base(w_pk->buffer));",
+        "        const auto pk_bytes = ggml_nbytes(w_pk);",
+        "        const auto pv_bytes = ggml_nbytes(w_pv);",
+        "        const auto buf_bytes = ggml_backend_buffer_get_size(w_pk->buffer);",
+        "        if (pk_addr >= base_addr && pk_addr - base_addr <= buf_bytes &&",
+        "            pk_bytes <= buf_bytes - (pk_addr - base_addr) &&",
+        "            pv_bytes <= buf_bytes - (pk_addr - base_addr) - pk_bytes &&",
+        "            pk_addr <= UINTPTR_MAX - pk_bytes &&",
+        "            reinterpret_cast<std::uintptr_t>(w_pv->data) == pk_addr + pk_bytes) {",
+        "            ggml_tensor * joined_kv_w = ggml_new_tensor_2d(ctx0, w_pk->type, w_pk->ne[0], w_pk->ne[1] + w_pv->ne[1]);",
+        "            GGML_ASSERT(ggml_nbytes(joined_kv_w) == pk_bytes + pv_bytes);",
+        "            joined_kv_w->data = w_pk->data;",
+        "            joined_kv_w->buffer = w_pk->buffer;",
+        "            joined_kv_w->flags = w_pk->flags;",
+        '            ggml_format_name(joined_kv_w, "%s_joined_ple_val", w_pk->name);',
+        "            ggml_tensor * joined_kv = build_lora_mm(joined_kv_w, emb);",
+        "            key = ggml_view_2d(ctx0, joined_kv, w_pk->ne[1], 1, joined_kv->nb[1], 0);",
+        "            value = ggml_view_2d(ctx0, joined_kv, w_pv->ne[1], 1, joined_kv->nb[1], static_cast<std::size_t>(w_pk->ne[1]) * sizeof(float));",
+        "            g_ple_conv_cache.joined_kv_hits.fetch_add(1, std::memory_order_relaxed);",
+        "        }",
+        "    }",
+        "    if (!key || !value) {",
+        "        key   = build_lora_mm(w_pk, emb);",
+        "        value = build_lora_mm(w_pv, emb);",
+        "    }",
+    ])
+    out = _require_replace(out, old_ple_kv, new_ple_kv, "ple_joined_kv_matvec")
+    old_ple_wk = "\n".join([
+        "        // column k of the [kern, hc_dim] kernel is one weight per channel",
+        "        ggml_tensor * wk = ggml_cont(ctx0,",
+        "                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,",
+        "                        model.layers[il].ple_conv1d->nb[1],",
+        "                        k * model.layers[il].ple_conv1d->nb[0]));",
+        "        // this kernel keeps the file type, so cast it before it multiplies an f32 activation",
+        "        wk = ggml_reshape_1d(ctx0, wk, hc_dim);",
+        "        if (wk->type != GGML_TYPE_F32) {",
+        "            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);",
+        "        }",
+    ])
+    new_ple_wk = "\n".join([
+        "        ggml_tensor * wk = g_ple_conv_cache.get_tap(model.layers, il, k, kern, hc_dim);",
+        "        if (wk != nullptr) {",
+        "            g_ple_conv_cache.precast_hits.fetch_add(1, std::memory_order_relaxed);",
+        "        } else {",
+        "            wk = ggml_cont(ctx0,",
+        "                    ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,",
+        "                            model.layers[il].ple_conv1d->nb[1],",
+        "                            k * model.layers[il].ple_conv1d->nb[0]));",
+        "            wk = ggml_reshape_1d(ctx0, wk, hc_dim);",
+        "            if (wk->type != GGML_TYPE_F32) {",
+        "                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);",
+        "            }",
+        "        }",
+    ])
+    return _require_replace(out, old_ple_wk, new_ple_wk, "ple_precast_conv1d_tap")
+
+
+def build_model_graph_compile_command(
+    orig_command: list[str],
+    model_graph_obj: Path,
+    app_include_dir: Path,
+    api_overlay_dir: Path,
+    vfs_overlay_path: Path,
+) -> list[str]:
+    """Construct the PS5 clang++ compile command for the P1 qwen4exp model_graph object."""
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg == "-ivfsoverlay":
+            cc.extend(["-ivfsoverlay", str(vfs_overlay_path)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(model_graph_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.endswith("/PS5-Qwen-Flash-Next/native/app"):
+            arg = f"-I{app_include_dir}" if norm.startswith("-I") else str(app_include_dir)
+        cc.append(arg)
+    cc[1:1] = ["-I", str(api_overlay_dir), "-I", str(app_include_dir)]
+    return cc
 
 
 def transform_cache_all_hit_fastpath(cache_text: str) -> str:
@@ -602,7 +724,7 @@ def main() -> None:
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
-    parser.add_argument("--arm", default="n2b_qd8_zero_copy_gpu_direct_preadv", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--arm", default="n4b_ple_precast_and_joined_kv_fusion", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -640,6 +762,8 @@ def main() -> None:
         "vk_prefill_pipeline.h",
         "direct_gpu_bundle_io.h",
         "direct_gpu_bundle_io.inc",
+        "ple_precast_fusion.h",
+        "ple_precast_fusion.inc",
     ):
         shutil.copy2(app_inc / header_name, api_overlay / header_name)
 
@@ -709,6 +833,39 @@ def main() -> None:
     if miss_cache:
         raise RuntimeError(f"MoE cache object missing required symbols: {sorted(miss_cache)}")
 
+    p1_model_dir = prov / "P1-model-source-65225"
+    p1_providers_json = next(p1_model_dir.glob("canonical-P1-providers*.json"))
+    p1_post_trunk_src = next((p1_model_dir / "graph").glob("*-qwen4exp.post-trunk.cpp"))
+    p1_source_view_json = next((p1_model_dir / "graph").glob("source-view*.json"))
+    p1_providers = json.loads(p1_providers_json.read_text(encoding="utf-8"))
+    post_trunk_out = out_dir / "qwen_api_qwen4exp.post-trunk.cpp"
+    post_trunk_out.write_text(
+        transform_model_graph_ple_fusion(p1_post_trunk_src.read_text(encoding="utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    mg_vfs = rewrite_vfs_overlay(
+        json.loads(p1_source_view_json.read_text(encoding="utf-8")),
+        app_inc,
+        p1_model_dir / "graph",
+    )
+    for root_entry in mg_vfs.get("roots", []):
+        if "qwen4exp.post-trunk.cpp" in root_entry.get("name", ""):
+            root_entry["external-contents"] = post_trunk_out.resolve().as_posix()
+    mg_vfs_out = out_dir / "model-graph-source-view.overlay.json"
+    mg_vfs_out.write_text(json.dumps(mg_vfs, indent=2) + "\n", encoding="utf-8")
+    model_graph_obj = out_dir / "qwen_api_model_graph.o"
+    cc_mg = build_model_graph_compile_command(
+        p1_providers["graph_command"], model_graph_obj, app_inc, api_overlay, mg_vfs_out
+    )
+    res_mg = subprocess.run(cc_mg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_mg.returncode != 0:
+        raise RuntimeError(f"Model graph compile failed ({res_mg.returncode}):\n{res_mg.stderr[-4000:]}")
+    orig_mg_path = Path(next(v for k, v in remap.items() if "P1-bd7f0537af692d66-model_graph.o" in v or "P1-bd7f0537af692d66-model_graph.o" in k))
+    miss_mg = _defined_external_symbols(nm_exe, orig_mg_path, env) - _defined_external_symbols(nm_exe, model_graph_obj, env)
+    if miss_mg:
+        raise RuntimeError(f"Model graph object missing required symbols: {sorted(miss_mg)}")
+
     pie_elf = out_dir / "qwen-native.pie.elf"
     ld = build_link_command(
         reb["link_command"],
@@ -719,6 +876,7 @@ def main() -> None:
         identities_obj=args.identities_object.resolve() if args.identities_object else None,
         capture_obj=capture_obj,
         cache_obj=cache_obj,
+        model_graph_obj=model_graph_obj,
     )
     res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_ld.returncode != 0:

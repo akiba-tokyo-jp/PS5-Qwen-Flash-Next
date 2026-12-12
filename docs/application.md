@@ -48,7 +48,11 @@ serialized (`native/app/vk_prefill_pipeline.h`), dispatches layer-wide QD=8
 zero-copy `O_DIRECT` `preadv` scatter DMA directly from the admitted bundle
 descriptors into two-canary-verified `HostVisible | HostCoherent | DeviceLocal`
 Vulkan expert-cache banks (`native/app/direct_gpu_bundle_io.h`,
-`native/app/direct_gpu_bundle_io.inc`), bypasses inactive route-capture
+`native/app/direct_gpu_bundle_io.inc`), elides unused speculative recurrent
+rollback slots (`ctx_params.n_rs_seq = 0`, freeing +112 MiB Direct VRAM) while
+pre-casting immutable PLE conv1d tap weights to F32 and fusing 1-token adjacent
+`ple_key + ple_value` Q8_0 matvecs (`native/app/ple_precast_fusion.h`,
+`native/app/ple_precast_fusion.inc`), bypasses inactive route-capture
 mutex locks in `completed_expert_routes.cpp`, and skips MoE miss-delivery
 scaffolding and 512-entry slot-map rescans on all-cache-hit layers while
 retaining startup and HTTP lifecycle stage reporting. Startup guards
@@ -104,14 +108,15 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`n2b_qd8_zero_copy_gpu_direct_preadv`) from retained native provenance receipts
-without contacting a console (`PS5_operations: 0`). It compiles the server entry,
-recompiles `native/app/completed_expert_routes.cpp` (lock-free inactive bypass)
-and the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged` + QD=8
-zero-copy `preadv` GPU Direct bank scatter DMA), verifies defined external symbol
-parity and 673 lossless driver tables, and emits a build receipt outside the
-repository. Both builders require the selected Windows toolchain, SDK and pinned
-upstream source; see
+`n4b_ple_precast_and_joined_kv_fusion`) from retained native provenance receipts
+without contacting a console (`PS5_operations: 0`). It compiles the server entry
+(`n_rs_seq = 0`), recompiles `native/app/completed_expert_routes.cpp` (lock-free
+inactive bypass), the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged`
++ QD=8 zero-copy `preadv` GPU Direct bank scatter DMA), and the P1 model graph
+(persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec
+fusion), verifies defined external symbol parity and 673 lossless driver tables,
+and emits a build receipt outside the repository. Both builders require the
+selected Windows toolchain, SDK and pinned upstream source; see
 [getting started](getting-started.md) for parameterized commands.
 
 Native linking connects the actual allocator/lifecycle/static-dispatch provider.

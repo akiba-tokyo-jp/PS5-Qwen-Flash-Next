@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "direct_gpu_bundle_io.h"
+#include "ple_precast_fusion.h"
 #include "vk_prefill_pipeline.h"
 
 #include "llama.h"

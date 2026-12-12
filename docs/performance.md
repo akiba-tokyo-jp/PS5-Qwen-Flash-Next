@@ -2,10 +2,11 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`r3b_prefill_pipelined_vk`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`n4b_ple_precast_and_joined_kv_fusion`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
-`r3b_prefill_pipelined_vk`). Results come from bounded native validation and
+`r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
+`n4b_ple_precast_and_joined_kv_fusion`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -40,7 +41,7 @@ S1's third condition was retained2, not exact-prefix.
 Each change has its own matched control. Multiplying their percentages would
 invent an unmeasured cumulative comparison. P1 establishes no exact-prefix gain.
 The README's underlying `R1 + P1` baseline table reports the P1 candidate means
-above alongside the later `r3b_prefill_pipelined_vk` OpenAI HTTP suite.
+above alongside the later `n4b_ple_precast_and_joined_kv_fusion` OpenAI HTTP suite.
 
 The [complete report](native-performance-comparisons-20261102.md) and
 [JSON evidence](native-performance-comparisons-20261102.json) preserve cohort
@@ -114,13 +115,14 @@ cases (`R0_cold`, `R1_retained`, `R2_exact_short` at 44->32.1 ms prefill,
 `R3_long_retained`, `R4_long_exact`, `R5_long_shared_prefix`). Only Stages 1
 and 2 (`2_prefix_reuse`) were retained from that nine-arm screen.
 
-### Multi-slot turn-end checkpoint, lightweight stage-sync, all-hit layer fast-path, request-scoped GPU boundary and prefill-pipelined Vulkan extensions (2026-12-12)
+### Multi-slot turn-end checkpoint, lightweight stage-sync, all-hit layer fast-path, request-scoped GPU boundary, prefill-pipelined Vulkan, QD=8 zero-copy `preadv` and PLE fusion extensions (2026-12-12)
 
 Against the merged `2_prefix_reuse` baseline (`0_baseline` in this follow-up
 campaign), a 17-request HTTP benchmark covering single-turn regimes (6 cases),
 interleaved 2-session multi-turn dialogue (6 cases, 48 tokens/turn) and
 761-token long-prefill shock + decode recovery (5 cases) evaluated Stage 1,
-Stage 2, Stage 3, Stage 4 and Phase R (driver/Vulkan pipeline) extensions:
+Stage 2, Stage 3, Stage 4, Phase R and Phase N (zero-copy NVMe->GPU DMA, routing
+and PLE fusion) extensions:
 
 | Arm | Exact greedy parity | Single-turn mean / warm-exact decode | Multi-turn follow-up prefill / mean decode | Long-prefill shock (761 tok) rate / upload | Recovery decode (`LP3` / `LP4`) | Suite total | Disposition |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -146,8 +148,12 @@ Stage 2, Stage 3, Stage 4 and Phase R (driver/Vulkan pipeline) extensions:
 | `n1_fused_cpu_router_single_split` | 4 / 17 | 14.405 / 16.838 tok/s | 23,761.2 ms / 13.169 tok/s | 19.37 tok/s / 50,214.9 MB | 12.772 / 12.213 tok/s | 155,446.5 ms | Rejected |
 | `n1b_gpu_residency_rank_single_split` | 0 / 17 | 14.804 / 15.327 tok/s | 17,958.6 ms / 15.187 tok/s | 19.47 tok/s / 49,522.2 MB | 15.539 / 16.626 tok/s | 139,217.1 ms | Rejected |
 | `n2a_zero_copy_gpu_direct_preadv` | **17 / 17** | 15.786 / 18.915 tok/s | 19,343.6 ms / 14.082 tok/s | 23.91 tok/s / 50,394.6 MB | 13.796 / 15.077 tok/s | 128,830.9 ms | Superseded by N2B |
-| `n2b_qd8_zero_copy_gpu_direct_preadv` | **17 / 17** | **15.792 / 18.879 tok/s** | **18,100.6 ms** / **14.069 tok/s** | **25.59 tok/s** / 50,394.6 MB | **13.811 / 15.097 tok/s** | **123,125.0 ms** | **Adopted (Phase N2B)** |
+| `n2b_qd8_zero_copy_gpu_direct_preadv` | **17 / 17** | 15.792 / 18.879 tok/s | 18,100.6 ms / 14.069 tok/s | 25.59 tok/s / 50,394.6 MB | 13.811 / 15.097 tok/s | 123,125.0 ms | Adopted (Phase N2B) |
 | `n2c_qd12_adaptive_zero_copy_preadv` | 17 / 17 | 15.752 / 18.889 tok/s | 18,217.9 ms / 14.033 tok/s | 25.40 tok/s / 50,394.6 MB | 13.721 / 15.032 tok/s | 124,066.3 ms | Superseded by N2B |
+| `n3a_confidence_gated_resident_tail_routing` | 17 / 17 | 15.732 / 18.803 tok/s | 18,087.4 ms / 13.993 tok/s | 25.72 tok/s / 50,394.6 MB | 13.741 / 15.050 tok/s | 123,339.1 ms | Rejected (neutral) |
+| `n3b_k4_expert_routing_screen` | 0 / 17 | 14.287 / 16.836 tok/s | 13,194.5 ms / 12.324 tok/s | 33.99 tok/s / 31,965.7 MB | 9.818 / 12.322 tok/s | 117,019.5 ms | Rejected |
+| `n4a_elide_unused_rs_rollback_copies` | **17 / 17** | 15.867 / 18.987 tok/s | 18,057.3 ms / 14.114 tok/s | 25.71 tok/s / 50,394.6 MB | 13.817 / 15.098 tok/s | 122,717.5 ms | Extended in N4B |
+| `n4b_ple_precast_and_joined_kv_fusion` | **17 / 17** | **15.897 / 19.053 tok/s** | **18,092.8 ms** / **14.131 tok/s** | **25.70 tok/s** / 50,394.6 MB | **13.828 / 15.173 tok/s** | **122,706.4 ms** | **Adopted (Phase N4B)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -270,14 +276,36 @@ false 4 MiB file-prefix serialization, and ~280K per-bundle `fstat`/`sysctl`
 traps. `QD = 4` (`n2a_zero_copy_gpu_direct_preadv`, **17 / 17**, **128,830.9 ms**,
 `LP2` **23.91 tok/s**) and `QD = 12` (`n2c_qd12_adaptive_zero_copy_preadv`,
 **17 / 17**, **124,066.3 ms**, `LP2` **25.40 tok/s**, +941.3 ms SMT contention vs
-`QD = 8`) bracketed the **`QD = 8`** optimum (**`n2b_qd8_zero_copy_gpu_direct_preadv`**,
-enabled by default in `tools/build_openai_api_server.py`), which preserved
-**17 / 17** exact greedy parity, cut 761-token `LP2` prefill from **39,422.2 ms
-(19.30 tok/s) to 29,740.9 ms (25.59 tok/s, +32.59%)**, reduced multi-turn
-follow-up prefill from **23,794.7 to 18,100.6 ms**, lifted decode across Cohort A
-(**15.792 tok/s**), Cohort B (**14.069 tok/s**) and Cohort C recovery (**13.811 /
-15.097 tok/s**), and lowered 17-case suite total by **-26,758.7 ms** vs `r3b` to
-**123,125.0 ms** (**-60,044.0 ms / -32.78%** vs `0_baseline`).
+`QD = 8`) bracketed the **`QD = 8`** optimum (**`n2b_qd8_zero_copy_gpu_direct_preadv`**),
+which preserved **17 / 17** exact greedy parity, cut 761-token `LP2` prefill from
+**39,422.2 ms (19.30 tok/s) to 29,740.9 ms (25.59 tok/s, +32.59%)**, reduced
+multi-turn follow-up prefill from **23,794.7 to 18,100.6 ms**, lifted decode
+across Cohort A (**15.792 tok/s**), Cohort B (**14.069 tok/s**) and Cohort C
+recovery (**13.811 / 15.097 tok/s**), and lowered 17-case suite total by
+**-26,758.7 ms** vs `r3b` to **123,125.0 ms** (**-60,044.0 ms / -32.78%** vs
+`0_baseline`). Two dynamic-routing refinements on top of `n2b` were screened and
+rejected: `n3a_confidence_gated_resident_tail_routing` (**17 / 17**, **123,339.1 ms**,
+**+214.1 ms** neutral) showed that 91.9% (24,560 / 26,736) of decode layers
+already had resident experts in ranks 5..6 under existing 1.5x ranking, while
+`n3b_k4_expert_routing_screen` (`k = 4`, **0 / 17**) cut `LP2` prefill to
+**22,391.9 ms** (**33.99 tok/s**) but regressed decode throughput across every
+cohort (`R2`/`R4` **20.566 / 19.333 tok/s**, Cohort B **14.069 -> 12.324 tok/s**,
+recovery **13.811 / 15.097 -> 9.818 / 12.322 tok/s**) and introduced terminology
+hallucination on `LP3`. Finally, **`n4a_elide_unused_rs_rollback_copies`** set
+`ctx_params.n_rs_seq = 0` on the non-speculative server context (**17 / 17**,
+**122,717.5 ms**, **-407.5 ms** vs `n2b`, freeing **+112 MiB** of PS5 Direct VRAM
+upfront and ~180 MB across 6 checkpoint slots while eliminating 168 conv
+rollback dispatches + 36 GDN recurrent-state rollback copies per step), and
+**`n4b_ple_precast_and_joined_kv_fusion`** (`native/app/ple_precast_fusion.h`,
+`native/app/ple_precast_fusion.inc`, enabled by default in
+`tools/build_openai_api_server.py`) extended `n4a` by pre-casting immutable PLE
+depthwise conv1d tap weights to persistent F32 Vulkan weights and fusing 1-token
+adjacent `ple_key + ple_value` Q8_0 matvecs, preserving **17 / 17** exact greedy
+parity while lifting exact-prefix decode to **21.795 / 21.846 tok/s**
+(**25.290 tok/s** once fully warm; Cohort A mean **15.897**, warm/exact mean
+**19.053 tok/s**; Cohort B mean **14.131 tok/s**; Cohort C recovery **13.828 /
+15.173 tok/s**; `R0_cold` prefill **4,989.2 ms**) and lowering 17-case suite
+total to **122,706.4 ms** (**-60,462.6 ms / -33.01%** vs `0_baseline`).
 
 ## New results
 
