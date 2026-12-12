@@ -142,6 +142,7 @@ Stage 2, Stage 3, Stage 4 and Phase R (driver/Vulkan pipeline) extensions:
 | `r2_compiler_vector_half_recompute` | 17 / 17 | 15.701 / 18.895 tok/s | 24,074.3 ms / 13.906 tok/s | 19.16 tok/s / 50,394.6 MB | 13.616 / 14.986 tok/s | 150,860.6 ms | Rejected (neutral) |
 | `r3a_pipelined_vk_submissions` | 17 / 17 | 15.435 / 18.519 tok/s | 23,787.1 ms / 13.737 tok/s | 19.33 tok/s / 50,394.6 MB | 13.454 / 14.750 tok/s | 150,417.9 ms | Superseded by R3B |
 | `r3b_prefill_pipelined_vk` | **17 / 17** | **15.686 / 18.875 tok/s** | **23,794.7 ms** / **13.925 tok/s** | **19.30 tok/s** / 50,394.6 MB | **13.571 / 14.880 tok/s** | **149,883.7 ms** | **Adopted (Phase R3B)** |
+| `r4_pigeonhole_kpool_turn_end` | 14 / 17 | 15.623 / 18.726 tok/s | 19,348.4 ms / 14.404 tok/s | 19.29 tok/s / 50,552.8 MB | 13.598 / 14.595 tok/s | 143,534.5 ms | Rejected |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -235,7 +236,16 @@ multi-turn follow-up **23,794.7 ms**), lifting `R4` exact decode to
 **21.693 tok/s** (warm/exact mean **18.875 tok/s**), and lowering suite total by
 another **-1,000.8 ms** to **149,883.7 ms** (**-33,285.3 ms / -18.17%** vs
 `0_baseline`). `r3b_prefill_pipelined_vk` is enabled by default in
-`tools/build_openai_api_server.py`.
+`tools/build_openai_api_server.py`. Finally, `r4_pigeonhole_kpool_turn_end`
+forced `kpool` (4-token) alignment at turn end by advancing 0..3 deterministic
+ChatML boundary tokens and allowing cross-session non-canonical restores (firing
+`turn_end` hits at 252 and 336 tokens on `MT2`/`MT3` and lowering follow-up
+prefill to **19,348.4 ms**), but chained non-canonical Gated DeltaNet recurrent
+drift truncated `MT3` generation from 48 to 6 tokens via premature EOS
+(**14 / 17** parity; its lower **19,348.4 ms** follow-up prefill and
+**143,534.5 ms** suite total partly reflect fewer `MT3` decode tokens and a
+shortened 461 -> 422-token `MT5` prompt) while adding +171.1..+299.9 ms
+request-total overhead on single-turn `R0`/`R3`/`R4`, so it was rejected.
 
 ## New results
 
