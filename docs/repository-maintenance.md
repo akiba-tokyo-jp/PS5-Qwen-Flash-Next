@@ -6,7 +6,7 @@ Initial publication preparation date: **2026-11-05** (updated **2026-12-12**).
 
 | Branch | Purpose |
 | --- | --- |
-| `main` | Maintained source, OpenAI-compatible server integration (`2b_all_hit_layer_fastpath`), public documentation and recorded validation baseline |
+| `main` | Maintained source, OpenAI-compatible server integration (`4c_request_scoped_gpu_boundary`), public documentation and recorded validation baseline |
 | `perf/strata-validation-20261105` | Historical branch preserved from the 2026-11-05 Strata follow-up (subsequent `ST3` live HTTP evaluation was completed on dedicated Title `PPSA99191` and recorded on `main`) |
 
 The selected R1/P1 evidence, the adopted OpenAI-compatible server optimizations

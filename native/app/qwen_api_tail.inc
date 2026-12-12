@@ -95,6 +95,7 @@
             qwen_app_io_trial_select(!engine_initialized);
             qwen_app_complete_predictive_expert();
 
+            const bool was_initialized = engine_initialized;
             if (!engine_initialized) {
                 qwen_native_driver_begin();
                 engine.reset();
@@ -112,19 +113,15 @@
                 qwen_app_reset_resident_expert_cache(&reset_st);
                 qwen_app_route_begin(14);
                 engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
-                // Omit per-token stage observer (journal write+fsync and boundary memory probe) in steady-state API serving.
-                engine->set_gpu_boundaries(qwen_native_driver_begin, qwen_native_driver_complete,
-                                           qwen_native_driver_retain, qwen_native_driver_checkpoint);
+                // Omit per-token stage observer and coalesce driver idle/epoch-retire/journal-fsync boundaries
+                // to once per HTTP request while preserving immediate fault retention on any inference exception.
+                constexpr auto noop_gpu_boundary = +[]() noexcept {};
+                engine->set_gpu_boundaries(noop_gpu_boundary, noop_gpu_boundary,
+                                           qwen_native_driver_retain, nullptr);
                 qwen_native_driver_complete();
                 qwen_app::configure_native_six_bank_refill(false);
                 engine_initialized = true;
                 publish_runtime_status();
-            } else {
-                qwen_native_driver_begin();
-                qwen_app_row_cache_select(true, false);
-                qwen_app_protection_begin(true, false);
-                qwen_app_route_phase(false);
-                qwen_native_driver_complete();
             }
 
             const auto t0 = qwen_app::ProfileClock::now();
@@ -140,6 +137,24 @@
                 job->error_message = "Prompt length " + std::to_string(prompt_tokens) +
                     " exceeds available context window " + std::to_string(n_ctx_live);
                 return;
+            }
+
+            struct RequestGpuBoundary {
+                bool completed = false;
+                RequestGpuBoundary() { qwen_native_driver_begin(); }
+                void complete() {
+                    qwen_native_driver_complete();
+                    completed = true;
+                }
+                ~RequestGpuBoundary() {
+                    if (!completed) qwen_native_driver_retain();
+                }
+            } request_gpu_boundary;
+
+            if (was_initialized) {
+                qwen_app_row_cache_select(true, false);
+                qwen_app_protection_begin(true, false);
+                qwen_app_route_phase(false);
             }
 
             const std::uint32_t max_out = std::min<std::uint32_t>(
@@ -192,6 +207,7 @@
             }
             engine->finish();
             qwen_app_complete_predictive_expert();
+            request_gpu_boundary.complete();
 
             job->metrics.total_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
             job->finish_reason = (stopped_eos || stopped_cancel) ? "stop" : "length";

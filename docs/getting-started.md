@@ -113,8 +113,9 @@ counters are labelled; it is not evidence of PS5 inference. See
 When the retained `R1 + P1` native provenance directory, pinned `llama.cpp`
 source tree and Windows PS5 cross-toolchain workspace are available locally,
 `tools/build_openai_api_server.py` compiles and signs the standalone headless
-OpenAI-compatible SELF (`eboot.bin`, default arm `2b_all_hit_layer_fastpath`)
-entirely on the host (`PS5_operations: 0`) into an output directory outside Git:
+OpenAI-compatible SELF (`eboot.bin`, default arm
+`4c_request_scoped_gpu_boundary`) entirely on the host (`PS5_operations: 0`)
+into an output directory outside Git:
 
 ```powershell
 $ProvenanceDir = "$QwenCache/current/provenance"
@@ -125,8 +126,8 @@ python tools/build_openai_api_server.py --provenance $ProvenanceDir --workspace 
 
 The builder verifies external symbol parity for the recompiled route-capture and
 MoE cache objects, audits all 673 lossless driver tables, inspects SELF segment
-headers and writes `receipt-2b_all_hit_layer_fastpath.json`. It never connects
-to or deploys onto a console.
+headers and writes `receipt-4c_request_scoped_gpu_boundary.json`. It never
+connects to or deploys onto a console.
 
 ## Reproduction and deployment boundaries
 

@@ -39,10 +39,13 @@ thread-affine resident expert caching stays valid across turns, while a 6-slot
 large-snapshot granularity, canonical 32-token boundary and `kpool`-aligned
 turn-end capture) reuses exact, shared-prefix and multi-turn sequence state.
 Steady-state token generation omits the validation-only per-token stage observer
-(journal `write`/`fsync` and boundary-memory probes), bypasses inactive
-route-capture mutex locks in `completed_expert_routes.cpp`, and skips MoE
-miss-delivery scaffolding and 512-entry slot-map rescans on all-cache-hit layers
-while retaining startup and HTTP lifecycle stage reporting. Startup guards
+(journal `write`/`fsync` and boundary-memory probes), coalesces `DriverLifecycle`
+idle/epoch-retirement/journal-`fsync` boundaries to one RAII
+`RequestGpuBoundary` per HTTP request (preserving immediate
+`qwen_native_driver_retain` fault protection), bypasses inactive route-capture
+mutex locks in `completed_expert_routes.cpp`, and skips MoE miss-delivery
+scaffolding and 512-entry slot-map rescans on all-cache-hit layers while
+retaining startup and HTTP lifecycle stage reporting. Startup guards
 `argv[1]` against `SceLncUtil` Title-ID strings (falling back to
 `/app0/qwen-runtime/app.json`) and unlinks stale `O_EXCL` report/driver journals
 before initialization so in-place process restarts succeed cleanly.
@@ -95,8 +98,8 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`2b_all_hit_layer_fastpath`) from retained native provenance receipts without
-contacting a console (`PS5_operations: 0`). It compiles the server entry,
+`4c_request_scoped_gpu_boundary`) from retained native provenance receipts
+without contacting a console (`PS5_operations: 0`). It compiles the server entry,
 recompiles `native/app/completed_expert_routes.cpp` (lock-free inactive bypass)
 and the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged`), verifies
 defined external symbol parity and 673 lossless driver tables, and emits a build

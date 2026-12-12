@@ -22,7 +22,7 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (retained across requests on a single inference worker thread) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token boundary & `kpool`-aligned turn-end snapshots) |
-| Steady-state serving path | `2b_all_hit_layer_fastpath` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip) |
+| Steady-state serving path | `4c_request_scoped_gpu_boundary` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary) |
 | Demanded source scratch | Existing bounded 8 MiB, four source lanes |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `872cc126…`, selected `cumulative-idle` |
@@ -44,18 +44,24 @@ logit cropping (Stage 1), `ModelCheckpoint` sequence-state prefix reuse
 (Stage 2, `2_prefix_reuse`, extended on 2026-12-12 to the 6-slot canonical-32
 and `kpool`-aligned turn-end cache `1a_turn_end_multislot`), lightweight
 steady-state stage synchronization omitting validation-only per-token stage
-journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`), and
+journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`),
 lock-free inactive route-capture bypass plus all-cache-hit MoE layer fast-path
-(`2b_all_hit_layer_fastpath`) were adopted after demonstrating exact-prefix,
-shared-prefix and interleaved multi-turn prefill/TTFT reductions plus ~11-13%
-decode throughput gains with **17/17** exact greedy token parity and clean
-in-place restart stability. Six Short-Tile shader and Strata `ST3` cache-wait
+(`2b_all_hit_layer_fastpath`), and request-scoped `DriverLifecycle`
+idle/retire/journal-`fsync` boundary coalescing
+(`4c_request_scoped_gpu_boundary`) were adopted after demonstrating exact-prefix,
+shared-prefix and interleaved multi-turn prefill/TTFT reductions plus ~27-36%
+decode throughput gains over `2_prefix_reuse` (exact-prefix **21.592 /
+21.634 tok/s**, single-turn mean **15.703 tok/s**) with **17/17** exact greedy
+token parity and clean in-place restart stability. Six Short-Tile shader and
+Strata `ST3` cache-wait
 variants, decode hot-expert freezing during long prefill
 (`1b_decode_expert_freeze`), a zero-allocation 1-pass CPU greedy sampler
 (`2a2_direct_greedy_sampler`), SSD next-layer relative-offset prefetch
 (`3a_relative_pread_prefetch`), cost-gated cache-only compact-rollback width-2
-speculative decode (`3b_cache_only_speculative`), and post-trunk `n_outputs = 0`
-short-circuit on non-final prefill chunks (`3c_zero_output_mid_prefill`) were
+speculative decode (`3b_cache_only_speculative`), post-trunk `n_outputs = 0`
+short-circuit on non-final prefill chunks (`3c_zero_output_mid_prefill`),
+canonical-32 multi-turn restore advancement (`4a_canonical_chain_multiturn`),
+and MoE `copy()` CPU lookup/timer micro-tuning (`4b_moe_copy_hotpath`) were
 benchmarked on live HTTP workloads and excluded because none added consistent
 net speedup with 17/17 exact greedy parity. See [performance](performance.md)
 and [application](application.md).
