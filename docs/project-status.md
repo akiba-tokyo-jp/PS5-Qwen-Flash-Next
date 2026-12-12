@@ -66,10 +66,12 @@ post-trunk `n_outputs = 0` short-circuit on non-final prefill chunks
 (`4b_moe_copy_hotpath`), startup Direct-memory checkpoint pre-warming
 (`4d_prewarmed_lean_checkpoints`), AVX2 non-temporal streaming Q2 expert uploads
 (`4e_avx2_nt_expert_upload`), PS5 winsys spin/backoff + CS chunk reuse
-(`r1a_winsys_wait_and_submit_fastpath`), and Mesa NIR vector half-select + ACO
-bounded two-use recompute (`r2_compiler_vector_half_recompute`) were benchmarked
-on live HTTP workloads and excluded because none added consistent net speedup
-with 17/17 exact greedy parity. See [performance](performance.md) and
+(`r1a_winsys_wait_and_submit_fastpath`), Mesa NIR vector half-select + ACO
+bounded two-use recompute (`r2_compiler_vector_half_recompute`), and forced
+`kpool`-aligned ChatML boundary turn-end capture (`r4_pigeonhole_kpool_turn_end`)
+were benchmarked on live HTTP workloads and excluded because none added
+consistent net speedup with 17/17 exact greedy parity and uncompromised
+multi-turn generation quality. See [performance](performance.md) and
 [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record

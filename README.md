@@ -64,8 +64,12 @@ runtime baseline:
   drifted greedy parity (**11/17**) while regressing suite time by **+1,587.4 ms**;
   and advancing canonical-32 chains across non-aligned multi-turn restores
   (`4a_canonical_chain_multiturn`, follow-up prefill **15,786.2 ms**, suite
-  **147,212.7 ms**) re-touched 12 SLRU tokens on `MT2` and drifted stateful
-  cache-aware 1.5x residency routing (**14/17** vs `0_baseline`).
+  **147,212.7 ms**) or forcing `kpool`-aligned turn-end snapshots via 0..3
+  ChatML boundary-token forward steps (`r4_pigeonhole_kpool_turn_end`, follow-up
+  prefill **19,348.4 ms**, suite **143,534.5 ms**, partly reflecting fewer
+  generated/prompt tokens after `MT3` truncated from 48 to 6 tokens via premature
+  EOS) drifted stateful cache-aware routing / chained Gated DeltaNet recurrent
+  state (**14/17** parity).
 
 Committed execution and deployment flags in `config/development.json` remain
 disabled, and private provenance inputs remain outside Git. See
