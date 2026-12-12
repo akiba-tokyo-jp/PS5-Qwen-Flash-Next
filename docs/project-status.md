@@ -61,7 +61,9 @@ variants, decode hot-expert freezing during long prefill
 speculative decode (`3b_cache_only_speculative`), post-trunk `n_outputs = 0`
 short-circuit on non-final prefill chunks (`3c_zero_output_mid_prefill`),
 canonical-32 multi-turn restore advancement (`4a_canonical_chain_multiturn`),
-and MoE `copy()` CPU lookup/timer micro-tuning (`4b_moe_copy_hotpath`) were
+MoE `copy()` CPU lookup/timer micro-tuning (`4b_moe_copy_hotpath`), startup
+Direct-memory checkpoint pre-warming (`4d_prewarmed_lean_checkpoints`), and
+AVX2 non-temporal streaming Q2 expert uploads (`4e_avx2_nt_expert_upload`) were
 benchmarked on live HTTP workloads and excluded because none added consistent
 net speedup with 17/17 exact greedy parity. See [performance](performance.md)
 and [application](application.md).

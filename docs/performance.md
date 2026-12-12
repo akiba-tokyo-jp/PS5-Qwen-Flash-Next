@@ -135,6 +135,8 @@ Stage 2, Stage 3 and Stage 4 server extensions:
 | `4a_canonical_chain_multiturn` | 14 / 17 | 13.353 / 15.668 tok/s | 15,786.2 ms / 12.377 tok/s | 18.99 tok/s / 50,635.8 MB | 11.993 / 12.693 tok/s | 147,212.7 ms | Rejected |
 | `4b_moe_copy_hotpath` | 17 / 17 | 13.377 / 15.694 tok/s | 24,384.7 ms / 12.106 tok/s | 19.06 tok/s / 50,394.6 MB | 11.944 / 12.937 tok/s | 157,672.7 ms | Rejected (neutral) |
 | `4c_request_scoped_gpu_boundary` | **17 / 17** | **15.703 / 18.858 tok/s** | **24,031.3 ms / 13.938 tok/s** | **19.16 tok/s** / 50,394.6 MB | **13.639 / 14.874 tok/s** | **150,884.5 ms** | **Adopted (Stage 4C)** |
+| `4d_prewarmed_lean_checkpoints` | 17 / 17 | 15.652 / 18.796 tok/s | 24,060.2 ms / 13.876 tok/s | 19.15 tok/s / 50,394.6 MB | 13.630 / 14.887 tok/s | 150,997.2 ms | Rejected (neutral) |
+| `4e_avx2_nt_expert_upload` | 17 / 17 | 15.544 / 18.715 tok/s | 24,453.4 ms / 13.712 tok/s | 18.88 tok/s / 50,394.6 MB | 13.431 / 14.678 tok/s | 153,020.3 ms | Rejected |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -163,8 +165,8 @@ when `fills.empty()` (`SchedulerSlotMaps::try_skip_unchanged`), improving all
 six single-turn decode regimes (`R0` `9.889 -> 9.937`, `R1` `12.051 -> 12.105`,
 `R2` `17.569 -> 17.668`, `R3` `11.131 -> 11.182`, `R4` `17.628 -> 17.693`, `R5`
 `11.397 -> 11.716 tok/s`; warm/exact mean `+1.04%`) with **17/17** exact greedy
-parity. Three Stage 3 candidates and two Stage 4 candidates were also tested
-and excluded: `3a_relative_pread_prefetch` speculatively queued same-rank
+parity. Three Stage 3 candidates and two pre-4C Stage 4 candidates were also
+tested and excluded: `3a_relative_pread_prefetch` speculatively queued same-rank
 next-layer expert offsets onto a background `pread` worker (51 predictions and
 0 hits across 138,770 SSD reads, **+629.1 ms** suite regression);
 `3b_cache_only_speculative` ran cost-gated cache-resident n-gram draft tokens
@@ -199,7 +201,14 @@ mean decode to **13.938 tok/s**, post-shock recovery to **13.639 /
 14.874 tok/s**, and cutting suite total by another **-6,795.1 ms** to
 **150,884.5 ms** (**-32,284.5 ms / -17.63%** vs `0_baseline`).
 `4c_request_scoped_gpu_boundary` is enabled by default in
-`tools/build_openai_api_server.py`.
+`tools/build_openai_api_server.py`. Two post-4C screens were also evaluated and
+excluded: `4d_prewarmed_lean_checkpoints` pre-allocated all 6 Direct-memory
+checkpoint slots (1.22 GB) at startup (`R0_cold` prefill `6,467.0 ->
+6,424.3 ms`, **17 / 17** parity) but remained neutral overall (**+112.7 ms /
++0.07%**); and `4e_avx2_nt_expert_upload` replaced >=256 KiB UMA `memcpy` expert
+uploads with AVX2 non-temporal `_mm256_stream_si256` + `_mm_sfence` stores
+(290,482 calls / 149.47 GB, **17 / 17** parity) and regressed suite total by
+**+2,135.9 ms (+1.42%)** relative to regular Write-Back `memcpy`.
 
 ## New results
 

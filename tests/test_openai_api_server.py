@@ -567,6 +567,116 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
 
+    def test_request_gpu_boundary_complete_and_idempotent_retain_on_exception(self) -> None:
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+
+        tail_src = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        start = tail_src.index("struct RequestGpuBoundary {")
+        end = tail_src.index("} request_gpu_boundary;", start) + len("}")
+        boundary_struct = tail_src[start:end] + ";"
+
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probe_cpp = tmp_path / "req_boundary_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    '#include "driver_lifecycle.h"',
+                    "#include <memory>",
+                    "#include <stdexcept>",
+                    "static int g_retire_calls = 0, g_ops_retains = 0, g_checkpoints = 0, g_waits = 0;",
+                    "static int g_begin_entries = 0, g_complete_entries = 0, g_retain_entries = 0;",
+                    "static std::uint64_t g_epoch = 0;",
+                    "static std::unique_ptr<qwen_app::DriverLifecycle> g_drv;",
+                    "static int op_open_log(const char *) { return 0; }",
+                    "static std::int32_t fake_agc(std::uint32_t) { return 0; }",
+                    "static bool op_platform_init() { return g_drv->initialize_agc(8, fake_agc) == 0; }",
+                    "static int op_prepare() { return 0; }",
+                    "static int op_owner_ready() { return 1; }",
+                    "static void op_snapshot(ps5_ai_arena_stats * s) { *s = {}; }",
+                    "static int op_kick_snapshot(ps5_ai_arena_kick_stats * k) {",
+                    "    *k = {}; k->initialized = 1; k->thread_started = 1; k->log_healthy = 1;",
+                    "    k->requested_epoch = g_epoch; k->completed_epoch = g_epoch; return 0;",
+                    "}",
+                    "static int op_retire_quiet(std::uint64_t) { ++g_retire_calls; return 1; }",
+                    "static bool op_checkpoint() { ++g_checkpoints; return true; }",
+                    "static void op_retain() { ++g_ops_retains; }",
+                    "static int op_wait_idle(std::uintptr_t) { ++g_waits; return 0; }",
+                    "static void op_stage(const char *) {}",
+                    "static void reset_ready_driver() {",
+                    "    g_retire_calls = g_ops_retains = g_checkpoints = g_waits = 0;",
+                    "    g_begin_entries = g_complete_entries = g_retain_entries = 0;",
+                    "    g_epoch = 0;",
+                    "    g_drv = std::make_unique<qwen_app::DriverLifecycle>(qwen_app::DriverOperations{",
+                    "        op_open_log, op_platform_init, op_prepare, op_owner_ready, op_snapshot,",
+                    "        op_kick_snapshot, op_retire_quiet, op_checkpoint, op_retain, op_wait_idle, op_stage});",
+                    "    g_drv->initialize(\"test.driver.log\");",
+                    "    g_drv->begin_work(); g_drv->register_device(0x1234u); g_drv->complete_work();",
+                    "    g_checkpoints = 0; g_waits = 0;",
+                    "}",
+                    "static void qwen_native_driver_begin() { ++g_begin_entries; g_drv->begin_work(); }",
+                    "static void qwen_native_driver_complete() { ++g_complete_entries; g_drv->complete_work(); }",
+                    "static void qwen_native_driver_retain() noexcept { ++g_retain_entries; g_drv->retain_fault(); }",
+                    boundary_struct,
+                    "int main() {",
+                    "    // Case 1: normal multi-batch request completes once and never triggers retain.",
+                    "    reset_ready_driver();",
+                    "    {",
+                    "        RequestGpuBoundary b;",
+                    "        g_drv->before_submit(); ++g_epoch; g_drv->after_submit();",
+                    "        g_drv->before_submit(); ++g_epoch; g_drv->after_submit();",
+                    "        b.complete();",
+                    "    }",
+                    "    if (g_begin_entries != 1 || g_complete_entries != 1 || g_retain_entries != 0 ||",
+                    "        g_ops_retains != 0 || g_retire_calls != 1 || g_checkpoints != 1 || g_waits != 1 || g_drv->faulted()) return 1;",
+                    "    // Case 2: direct exception without inner retain — ~RequestGpuBoundary() itself must trigger retain.",
+                    "    reset_ready_driver();",
+                    "    try {",
+                    "        RequestGpuBoundary b;",
+                    "        g_drv->before_submit(); ++g_epoch; g_drv->after_submit();",
+                    "        throw std::runtime_error(\"direct_boom\");",
+                    "    } catch (const std::runtime_error &) {}",
+                    "    if (g_begin_entries != 1 || g_complete_entries != 0 || g_retain_entries != 1 ||",
+                    "        g_ops_retains != 1 || !g_drv->faulted()) return 2;",
+                    "    // Case 3: inner ScopedGpuBoundary retain + outer ~RequestGpuBoundary() — 2 raw entries, 1 underlying ops.retain.",
+                    "    reset_ready_driver();",
+                    "    try {",
+                    "        RequestGpuBoundary b;",
+                    "        qwen_native_driver_retain();",
+                    "        throw std::runtime_error(\"nested_boom\");",
+                    "    } catch (const std::runtime_error &) {}",
+                    "    if (g_begin_entries != 1 || g_complete_entries != 0 || g_retain_entries != 2 ||",
+                    "        g_ops_retains != 1 || !g_drv->faulted()) return 3;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "req_boundary_probe.exe"
+            r_cc = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    f"-I{ROOT / 'native/app'}",
+                    str(probe_cpp),
+                    str(ROOT / "native/app/driver_lifecycle.cpp"),
+                    "-o",
+                    str(probe_exe),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
