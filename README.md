@@ -20,26 +20,33 @@ HTTP/SSE server** (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
 runtime baseline:
 
 * **Adopted (Stage 1, Stage 2, Stage 1A multi-slot, Stage 2A lightweight stage
-  sync, Stage 2B all-hit layer fast-path, Stage 4C request-scoped GPU boundary &
-  Phase R3B prefill-pipelined Vulkan submissions)**: single-worker resident
+  sync, Stage 2B all-hit layer fast-path, Stage 4C request-scoped GPU boundary,
+  Phase R3B prefill-pipelined Vulkan submissions & Phase N2B QD=8 zero-copy
+  GPU Direct `preadv` scatter DMA)**: single-worker resident
   expert-cache retention with multi-token prefill logit cropping, a **6-slot PS5
   Direct-memory prefix/turn-end checkpoint cache with canonical 32-token boundary
   alignment** (`1a_turn_end_multislot`), **omission of per-token stage-journal
   `write`/`fsync` + boundary-memory probes** (`2a_light_stage_sync`),
   **lock-free inactive route-capture bypass plus all-cache-hit MoE layer
   fast-path** (`2b_all_hit_layer_fastpath`), **request-scoped driver boundary
-  coalescing** (`4c_request_scoped_gpu_boundary`), and **canary-verified
-  pipelined Vulkan submissions during multi-token (`>= 4`) prefill batches while
-  keeping 1-token decode serialized** (`r3b_prefill_pipelined_vk`). On the
-  17-case single-turn / interleaved 2-session multi-turn / post-long-prefill
-  recovery suite with **17/17 exact greedy token parity**, multi-turn follow-up
-  prefill drops from **43,810.9 ms to 23,794.7 ms** (reused tokens **524/1,344 to
-  876/1,344**), single-turn mean decode rises from **11.982 to 15.686 tok/s**
-  (warm/exact mean **13.830 to 18.875 tok/s**, exact-prefix `R2`/`R4` **21.595 /
-  21.693 tok/s**; multi-turn mean **10.987 to 13.925 tok/s**; post-long-prefill
-  recovery `LP3`/`LP4` **10.841 / 11.595 to 13.571 / 14.880 tok/s**; 761-token
-  long prefill **39,954.8 to 39,422.2 ms / 19.30 tok/s**), and total suite time
-  drops from **183,169.0 ms to 149,883.7 ms** (**-33,285.3 ms / -18.17%**).
+  coalescing** (`4c_request_scoped_gpu_boundary`), **canary-verified pipelined
+  Vulkan submissions during multi-token (`>= 4`) prefill batches**
+  (`r3b_prefill_pipelined_vk`), and **layer-wide QD=8 zero-copy `O_DIRECT`
+  `preadv` scatter DMA directly from NVMe bundle descriptors into two-canary-verified
+  `HostVisible | HostCoherent | DeviceLocal` Vulkan expert-cache banks**
+  (`n2b_qd8_zero_copy_gpu_direct_preadv`, 93,593 / 93,593 zero-copy bundle
+  transfers, 0 extra FDs, 0 extra Direct memory bytes, eliminating ~143.8 GB of
+  main-thread serial scratch-to-bank `memcpy` and per-bundle `fstat`/`sysctl`
+  traps). On the 17-case single-turn / interleaved 2-session multi-turn /
+  post-long-prefill recovery suite with **17/17 exact greedy token parity**,
+  multi-turn follow-up prefill drops from **43,810.9 ms to 18,100.6 ms** (**-58.68%**,
+  reused tokens **524/1,344 to 876/1,344**), 761-token long prefill drops from
+  **39,954.8 ms (19.05 tok/s) to 29,740.9 ms (25.59 tok/s, -25.56%)**, single-turn
+  mean decode rises from **11.982 to 15.792 tok/s** (warm/exact mean **13.830 to
+  18.879 tok/s**, exact-prefix `R2`/`R4` **21.638 / 21.563 tok/s**; multi-turn
+  mean **10.987 to 14.069 tok/s**; post-long-prefill recovery `LP3`/`LP4`
+  **10.841 / 11.595 to 13.811 / 15.097 tok/s**), and total suite time drops from
+  **183,169.0 ms to 123,125.0 ms** (**-60,044.0 ms / -32.78%**).
 * **Evaluated and not adopted**: six Short-Tile shader (`1row`, `1or2`,
   2-module and 7-module) and Strata `ST3` cache-wait (`group`, `readback`)
   variants proved neutral or slower than `2_prefix_reuse`; decode hot-expert
@@ -69,7 +76,11 @@ runtime baseline:
   prefill **19,348.4 ms**, suite **143,534.5 ms**, partly reflecting fewer
   generated/prompt tokens after `MT3` truncated from 48 to 6 tokens via premature
   EOS) drifted stateful cache-aware routing / chained Gated DeltaNet recurrent
-  state (**14/17** parity).
+  state (**14/17** parity); and shifting decode router top-k + weight
+  normalization onto CPU custom ops (`n1_fused_cpu_router_single_split`, **4/17**
+  parity, **155,446.5 ms**) or unlatched per-layer GPU residency multiplies
+  (`n1b_gpu_residency_rank_single_split`, **0/17** parity, exact-prefix `R2`/`R4`
+  **16.130 / 15.721 tok/s**) regressed exact-prefix decode and drifted parity.
 
 Committed execution and deployment flags in `config/development.json` remain
 disabled, and private provenance inputs remain outside Git. See
@@ -78,7 +89,7 @@ disabled, and private provenance inputs remain outside Git. See
 
 ## Measured performance
 
-### OpenAI-compatible HTTP/SSE server (`r3b_prefill_pipelined_vk`, 2026-12-12)
+### OpenAI-compatible HTTP/SSE server (`n2b_qd8_zero_copy_gpu_direct_preadv`, 2026-12-12)
 
 On dedicated PS5 Title `PPSA99191` (`qwen3.8-flash-next`, `n_ctx = 2048`,
 17-request live HTTP suite with **17/17 exact greedy token parity** against
@@ -86,14 +97,14 @@ the `2_prefix_reuse` control):
 
 | Workload regime | Prompt / reuse | Prefill | Decode rate / suite total |
 | --- | --- | ---: | ---: |
-| Cold application cache (`R0_cold`) | 67 tok (0 reused) | 6,433.8 ms | **11.044 tok/s** |
-| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | 2,512.9 / 13,849.1 ms | **13.819 / 12.625 tok/s** |
-| Exact-prefix checkpoint hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **22.1 / 23.0 ms** | **21.595 / 21.693 tok/s** |
-| Shared-prefix checkpoint hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,655.6 ms** | **13.338 tok/s** |
-| Single-turn 6-case mean / warm-exact mean | 6 single-turn cases | — | **15.686 / 18.875 tok/s** |
-| Interleaved 2-session multi-turn (4 follow-ups, 6 turns) | 876 / 1,344 follow-up tok reused | **23,794.7 ms** (-45.7%) | **13.925 tok/s** |
-| 761-token long-prefill shock (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok shock -> 49 / 50 tok | 39,422.2 ms (**19.30 tok/s**) | **13.571 / 14.880 tok/s** |
-| Full 17-request HTTP suite total | 17 requests | — | **149,883.7 ms** (-18.17%) |
+| Cold application cache (`R0_cold`) | 67 tok (0 reused) | **5,031.5 ms** | **11.219 tok/s** |
+| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,950.4 / 10,446.8 ms** | **14.073 / 12.824 tok/s** |
+| Exact-prefix checkpoint hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **22.1 / 22.8 ms** | **21.638 / 21.563 tok/s** |
+| Shared-prefix checkpoint hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,040.6 ms** | **13.436 tok/s** |
+| Single-turn 6-case mean / warm-exact mean | 6 single-turn cases | — | **15.792 / 18.879 tok/s** |
+| Interleaved 2-session multi-turn (4 follow-ups, 6 turns) | 876 / 1,344 follow-up tok reused | **18,100.6 ms** (-58.7%) | **14.069 tok/s** |
+| 761-token long-prefill shock (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok shock -> 49 / 50 tok | **29,740.9 ms** (**25.59 tok/s**) | **13.811 / 15.097 tok/s** |
+| Full 17-request HTTP suite total | 17 requests | — | **123,125.0 ms** (-32.78%) |
 
 ### Underlying R1 + P1 engine baseline (2026-11-02)
 

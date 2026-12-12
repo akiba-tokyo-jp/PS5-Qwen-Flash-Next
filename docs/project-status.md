@@ -22,8 +22,8 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (retained across requests on a single inference worker thread) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token boundary & `kpool`-aligned turn-end snapshots) |
-| Steady-state serving path | `r3b_prefill_pipelined_vk` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions) |
-| Demanded source scratch | Existing bounded 8 MiB, four source lanes |
+| Steady-state serving path | `n2b_qd8_zero_copy_gpu_direct_preadv` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, layer-wide QD=8 zero-copy `O_DIRECT` `preadv` scatter DMA directly into GPU Direct cache banks) |
+| Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `872cc126…`, selected `cumulative-idle` |
 | Persistent shader/pipeline caches | Disabled |
@@ -48,13 +48,17 @@ journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`),
 lock-free inactive route-capture bypass plus all-cache-hit MoE layer fast-path
 (`2b_all_hit_layer_fastpath`), request-scoped `DriverLifecycle`
 idle/retire/journal-`fsync` boundary coalescing
-(`4c_request_scoped_gpu_boundary`), and canary-verified pipelined Vulkan
+(`4c_request_scoped_gpu_boundary`), canary-verified pipelined Vulkan
 submissions during multi-token (`>= 4`) prefill batches
-(`r3b_prefill_pipelined_vk`) were adopted after demonstrating exact-prefix,
-shared-prefix and interleaved multi-turn prefill/TTFT reductions plus ~27-36%
-decode throughput gains over `2_prefix_reuse` (exact-prefix **21.595 /
-21.693 tok/s**, single-turn mean **15.686 tok/s**, suite total **149,883.7 ms**)
-with **17/17** exact greedy token parity and clean in-place restart stability.
+(`r3b_prefill_pipelined_vk`), and layer-wide QD=8 zero-copy `O_DIRECT` `preadv`
+scatter DMA directly into two-canary-verified GPU Direct expert-cache banks
+(`n2b_qd8_zero_copy_gpu_direct_preadv`) were adopted after demonstrating
+exact-prefix, shared-prefix, long-prefill (**25.59 tok/s**) and interleaved
+multi-turn prefill/TTFT reductions (**18,100.6 ms** follow-up prefill, **-58.68%**)
+plus ~27-36% decode throughput gains over `2_prefix_reuse` (exact-prefix
+**21.638 / 21.563 tok/s**, single-turn mean **15.792 tok/s**, suite total
+**123,125.0 ms**, **-32.78%**) with **17/17** exact greedy token parity and clean
+in-place restart stability.
 Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
 freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
 1-pass CPU greedy sampler (`2a2_direct_greedy_sampler`), SSD next-layer
@@ -67,12 +71,13 @@ post-trunk `n_outputs = 0` short-circuit on non-final prefill chunks
 (`4d_prewarmed_lean_checkpoints`), AVX2 non-temporal streaming Q2 expert uploads
 (`4e_avx2_nt_expert_upload`), PS5 winsys spin/backoff + CS chunk reuse
 (`r1a_winsys_wait_and_submit_fastpath`), Mesa NIR vector half-select + ACO
-bounded two-use recompute (`r2_compiler_vector_half_recompute`), and forced
-`kpool`-aligned ChatML boundary turn-end capture (`r4_pigeonhole_kpool_turn_end`)
-were benchmarked on live HTTP workloads and excluded because none added
-consistent net speedup with 17/17 exact greedy parity and uncompromised
-multi-turn generation quality. See [performance](performance.md) and
-[application](application.md).
+bounded two-use recompute (`r2_compiler_vector_half_recompute`), forced
+`kpool`-aligned ChatML boundary turn-end capture (`r4_pigeonhole_kpool_turn_end`),
+and CPU/GPU decode router-split rewrites (`n1_fused_cpu_router_single_split`,
+`n1b_gpu_residency_rank_single_split`) were benchmarked on live HTTP workloads
+and excluded because none added consistent net speedup with 17/17 exact greedy
+parity and uncompromised multi-turn generation quality. See
+[performance](performance.md) and [application](application.md).
 
 ## Historical 2026-11-05 Strata console session record
 

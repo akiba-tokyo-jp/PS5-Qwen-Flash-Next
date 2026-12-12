@@ -39,7 +39,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "r3b_prefill_pipelined_vk") -> str:
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "n2b_qd8_zero_copy_gpu_direct_preadv") -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -352,7 +352,126 @@ def build_link_command(
         ld.append(resolved)
     if "--wrap=llama_process" not in ld:
         raise ValueError("--wrap=llama_process must remain enabled for multi-token prefill logit cropping")
+    for wrap_flag in ("--wrap=open", "--wrap=close", "--wrap=pread"):
+        if wrap_flag not in ld:
+            ld.insert(1, wrap_flag)
     return ld
+
+
+def transform_cache_direct_bundle_io(cache_text: str) -> str:
+    """Wire QD=8 zero-copy O_DIRECT preadv scatter-DMA delivery for admitted full Q2 expert bundles."""
+    out = _require_replace(
+        cache_text,
+        '#include "scheduler_slot_maps.h"',
+        '#include "scheduler_slot_maps.h"\n#include "direct_gpu_bundle_io.inc"',
+        "cache_direct_bundle_io_include",
+    )
+    old_bundle_loop = """            struct Group{Upload*upload;std::array<int,5>slots{};};
+            std::array<size_t,320>selected{};size_t chosen=0;
+            for(size_t i=0;i<fills.size();++i)if(qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[i].expert))>=0)selected[chosen++]=i;
+            std::sort(selected.begin(),selected.begin()+chosen,[&](size_t a,size_t b){return qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[a].expert))<qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[b].expert));});
+            for(size_t cursor=0;cursor<chosen;){
+                Group group{&upload,{}};std::array<unsigned,5>experts{};
+                const unsigned count=unsigned(std::min<size_t>(5,chosen-cursor));
+                for(unsigned j=0;j<count;++j){const auto i=selected[cursor+j];experts[j]=unsigned(fills[i].expert);group.slots[j]=fills[i].slot;}
+                const auto n=qwen_app_try_Q2_bundle_group(unsigned(il),experts.data(),count,&group,
+                    [](void*opaque,unsigned item,unsigned role,const void*source,std::size_t size){
+                        if(item>=5)throw std::runtime_error("Bundle group destination index is unowned");
+                        auto&group=*static_cast<Group*>(opaque);auto&u=*group.upload;u.slot=group.slots[item];if(role>2||u.slot<0||u.slot>=int(output_Q8_selected_slots))
+                            throw std::runtime_error("Bundle destination slot is unowned");
+                        auto*bank=u.banks[role];const auto offset=size_t(u.slot)*bank->nb[2]+u.residues[role];
+                        if(offset>ggml_nbytes(bank)||size>ggml_nbytes(bank)-offset)
+                            throw std::runtime_error("Bundle destination exceeds its owned bank");
+                        ggml_backend_tensor_set(bank,source,offset,size);
+
+                    });
+                if(!n||n>count)throw std::runtime_error("Bundle group completion count differs");
+                for(unsigned j=0;j<n;++j){delivered[selected[cursor+j]]=true;bytes+=1536000;}cursor+=n;
+            }"""
+    new_bundle_loop = """            struct Group{Upload*upload;std::array<int,5>slots{};};
+            std::array<size_t,320>selected{};size_t chosen=0;
+            for(size_t i=0;i<fills.size();++i)if(qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[i].expert))>=0)selected[chosen++]=i;
+            std::sort(selected.begin(),selected.begin()+chosen,[&](size_t a,size_t b){return qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[a].expert))<qwen_app_Q2_bundle_index(unsigned(il),unsigned(fills[b].expert));});
+
+            std::array<std::uint8_t *, 3> bank_bases{};
+            std::array<std::size_t, 3> bank_avails{};
+            bool banks_direct_ok = true;
+            for (unsigned r = 0; r < 3; ++r) {
+                bank_bases[r] = resolve_vk_direct_bank_base(upload.banks[r], &bank_avails[r]);
+                if (!bank_bases[r]) banks_direct_ok = false;
+            }
+            auto * shared_win = static_cast<std::uint8_t *>(g_direct_bundle_shared_window.load(std::memory_order_acquire));
+            std::array<size_t, 320> fallback_sel{};
+            size_t fallback_chosen = 0;
+            if (banks_direct_ok && shared_win != nullptr && chosen > 0) {
+                std::array<DirectBundleJob, 320> djobs{};
+                std::array<size_t, 320> dfill_idx{};
+                unsigned dcount = 0;
+                for (size_t k = 0; k < chosen; ++k) {
+                    const size_t fi = selected[k];
+                    const int bidx = qwen_app_Q2_bundle_index(unsigned(il), unsigned(fills[fi].expert));
+                    const int slot = fills[fi].slot;
+                    if (bidx >= 4096 && slot >= 0 && slot < int(output_Q8_selected_slots)) {
+                        const unsigned ordinal = unsigned(bidx - 4096);
+                        const unsigned part = ordinal / 348u;
+                        const int pfd = (part < 66u) ? (g_direct_bundle_part_fd_plus1[part].load(std::memory_order_relaxed) - 1) : -1;
+                        const std::size_t off0 = std::size_t(slot) * 537600u + upload.residues[0];
+                        const std::size_t off1 = std::size_t(slot) * 537600u + upload.residues[1];
+                        const std::size_t off2 = std::size_t(slot) * 460800u + upload.residues[2];
+                        if (pfd >= 0 &&
+                            off0 + 537600u <= bank_avails[0] &&
+                            off1 + 537600u <= bank_avails[1] &&
+                            off2 + 460800u <= bank_avails[2]) {
+                            djobs[dcount] = {
+                                pfd,
+                                slot,
+                                std::uint64_t(ordinal % 348u) * 1540096ULL,
+                                bank_bases[0] + off0,
+                                bank_bases[1] + off1,
+                                bank_bases[2] + off2,
+                            };
+                            dfill_idx[dcount] = fi;
+                            ++dcount;
+                            continue;
+                        }
+                    }
+                    fallback_sel[fallback_chosen++] = fi;
+                }
+                if (dcount > 0) {
+                    if (g_direct_bundle_pool.execute_batch(djobs.data(), dcount, shared_win)) {
+                        for (unsigned j = 0; j < dcount; ++j) {
+                            delivered[dfill_idx[j]] = true;
+                            bytes += 1536000;
+                        }
+                    } else {
+                        for (unsigned j = 0; j < dcount; ++j) {
+                            fallback_sel[fallback_chosen++] = dfill_idx[j];
+                        }
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < chosen; ++k) fallback_sel[fallback_chosen++] = selected[k];
+            }
+
+            for(size_t cursor=0;cursor<fallback_chosen;){
+                Group group{&upload,{}};std::array<unsigned,5>experts{};
+                const unsigned count=unsigned(std::min<size_t>(5,fallback_chosen-cursor));
+                for(unsigned j=0;j<count;++j){const auto i=fallback_sel[cursor+j];experts[j]=unsigned(fills[i].expert);group.slots[j]=fills[i].slot;}
+                const auto n=qwen_app_try_Q2_bundle_group(unsigned(il),experts.data(),count,&group,
+                    [](void*opaque,unsigned item,unsigned role,const void*source,std::size_t size){
+                        if(item>=5)throw std::runtime_error("Bundle group destination index is unowned");
+                        auto&group=*static_cast<Group*>(opaque);auto&u=*group.upload;u.slot=group.slots[item];if(role>2||u.slot<0||u.slot>=int(output_Q8_selected_slots))
+                            throw std::runtime_error("Bundle destination slot is unowned");
+                        auto*bank=u.banks[role];const auto offset=size_t(u.slot)*bank->nb[2]+u.residues[role];
+                        if(offset>ggml_nbytes(bank)||size>ggml_nbytes(bank)-offset)
+                            throw std::runtime_error("Bundle destination exceeds its owned bank");
+                        ggml_backend_tensor_set(bank,source,offset,size);
+
+                    });
+                if(!n||n>count)throw std::runtime_error("Bundle group completion count differs");
+                for(unsigned j=0;j<n;++j){delivered[fallback_sel[cursor+j]]=true;bytes+=1536000;g_direct_bundle_fallback.fetch_add(1,std::memory_order_relaxed);}cursor+=n;
+            }"""
+    return _require_replace(out, old_bundle_loop, new_bundle_loop, "cache_direct_bundle_io_loop")
 
 
 def transform_cache_all_hit_fastpath(cache_text: str) -> str:
@@ -483,7 +602,7 @@ def main() -> None:
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
-    parser.add_argument("--arm", default="r3b_prefill_pipelined_vk", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--arm", default="n2b_qd8_zero_copy_gpu_direct_preadv", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -519,6 +638,8 @@ def main() -> None:
         "model_identity_namespace.h",
         "scheduler_slot_maps.h",
         "vk_prefill_pipeline.h",
+        "direct_gpu_bundle_io.h",
+        "direct_gpu_bundle_io.inc",
     ):
         shutil.copy2(app_inc / header_name, api_overlay / header_name)
 
@@ -570,7 +691,9 @@ def main() -> None:
     cache_vfs_out.write_text(json.dumps(cache_vfs_rewritten, indent=2) + "\n", encoding="utf-8")
     cache_cpp_out = out_dir / "qwen_api_cache.private.cpp"
     cache_cpp_out.write_text(
-        transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8")),
+        transform_cache_direct_bundle_io(
+            transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+        ),
         encoding="utf-8",
         newline="\n",
     )
