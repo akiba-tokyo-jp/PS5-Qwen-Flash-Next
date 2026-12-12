@@ -72,10 +72,12 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "n2b_qd8_zero_copy_gpu_direct_preadv"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "n4b_ple_precast_and_joined_kv_fusion"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
+        self.assertIn("ctx_params.n_rs_seq = 0;", out_default)
         self.assertIn('"vk_prefill_pipeline"', out_default)
+        self.assertIn('"ple_fusion"', out_default)
         self.assertIn('"direct_bundle_io"', out_default)
         self.assertIn("engine->set_gpu_boundaries(noop_gpu_boundary, noop_gpu_boundary,", out_default)
         self.assertIn("request_gpu_boundary.complete();", out_default)
@@ -189,6 +191,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             "D:/old/722e9a8353869c8e-required-input-identities.o",
             "D:/old/58b802f609c8221b-capture.o",
             "D:/old/9ff5e9628df23bea-cache.o",
+            "D:/old/P1-bd7f0537af692d66-model_graph.o",
             "C:/missing/retained_lib.a",
             "-o",
             "D:/old/pie.elf",
@@ -202,6 +205,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             identities_obj=Path("D:/out/ids.o"),
             capture_obj=Path("D:/out/capture.o"),
             cache_obj=Path("D:/out/cache.o"),
+            model_graph_obj=Path("D:/out/model_graph.o"),
         )
         self.assertIn("--wrap=llama_process", ld)
         self.assertIn("--wrap=open", ld)
@@ -215,6 +219,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn(str(Path("D:/out/ids.o")), ld)
         self.assertIn(str(Path("D:/out/capture.o")), ld)
         self.assertIn(str(Path("D:/out/cache.o")), ld)
+        self.assertIn(str(Path("D:/out/model_graph.o")), ld)
         self.assertIn("D:/retained/retained_lib.a", ld)
 
     def test_transform_cache_all_hit_fastpath_and_fail_closed(self) -> None:
@@ -956,6 +961,138 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                 encoding="utf-8",
             )
             probe_exe = tmp_path / "direct_bundle_io_probe.exe"
+            r_cc = subprocess.run(
+                [clangxx, "-std=c++20", f"-I{ROOT / 'native/app'}", str(probe_cpp), "-o", str(probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_ple_precast_fusion_transform_and_host_contracts(self) -> None:
+        synthetic_pt = NL.join([
+            "ggml_tensor * llama_model_qwen4exp::graph::build_ple(",
+            "        llm_graph_input_rs * inp,",
+            "        ggml_tensor *        emb,",
+            "        ggml_tensor *        hidden,",
+            "        int                  il) {",
+            "    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);",
+            "    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);",
+            "        // column k of the [kern, hc_dim] kernel is one weight per channel",
+            "        ggml_tensor * wk = ggml_cont(ctx0,",
+            "                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,",
+            "                        model.layers[il].ple_conv1d->nb[1],",
+            "                        k * model.layers[il].ple_conv1d->nb[0]));",
+            "        // this kernel keeps the file type, so cast it before it multiplies an f32 activation",
+            "        wk = ggml_reshape_1d(ctx0, wk, hc_dim);",
+            "        if (wk->type != GGML_TYPE_F32) {",
+            "            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);",
+            "        }",
+            "}",
+        ])
+        out_pt = builder.transform_model_graph_ple_fusion(synthetic_pt)
+        self.assertIn('#include "ple_precast_fusion.inc"', out_pt)
+        self.assertIn("g_ple_conv_cache.get_tap(model.layers, il, k, kern, hc_dim)", out_pt)
+        self.assertIn("%s_joined_ple_val", out_pt)
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_ple_fusion(synthetic_pt.replace("ple_key", "missing_key"))
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probe_cpp = tmp_path / "ple_fusion_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    "#include <cmath>",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "#include <cstring>",
+                    "#include <vector>",
+                    "enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_F16 = 1, GGML_TYPE_BF16 = 30, GGML_TYPE_Q8_0 = 8 };",
+                    "enum ggml_backend_buffer_usage { GGML_BACKEND_BUFFER_USAGE_ANY = 0, GGML_BACKEND_BUFFER_USAGE_WEIGHTS = 1 };",
+                    "struct ggml_bf16_t { std::uint16_t bits; };",
+                    "using ggml_fp16_t = std::uint16_t;",
+                    "float ggml_bf16_to_fp32(ggml_bf16_t x) { std::uint32_t u = static_cast<std::uint32_t>(x.bits) << 16; float f = 0.0f; std::memcpy(&f, &u, 4); return f; }",
+                    "float ggml_fp16_to_fp32(ggml_fp16_t x) { return static_cast<float>(x); }",
+                    "using ggml_backend_buffer_type_t = void *;",
+                    "struct MockBuffer { int id; std::uint32_t usage = 0; };",
+                    "using ggml_backend_buffer_t = MockBuffer *;",
+                    "struct ggml_tensor {",
+                    "    ggml_type type = GGML_TYPE_F32;",
+                    "    std::int64_t ne[2]{1, 1};",
+                    "    std::size_t nb[2]{4, 4};",
+                    "    ggml_backend_buffer_t buffer = nullptr;",
+                    "    void * data = nullptr;",
+                    "    std::vector<std::uint8_t> storage;",
+                    "};",
+                    "struct ggml_context { std::vector<ggml_tensor *> created; };",
+                    "struct ggml_init_params { std::size_t mem_size; void * mem_buffer; bool no_alloc; };",
+                    "static int g_alloc_calls = 0;",
+                    "static int g_free_calls = 0;",
+                    "std::size_t ggml_tensor_overhead() { return 64; }",
+                    "ggml_context * ggml_init(ggml_init_params) { return new ggml_context(); }",
+                    "void ggml_free(ggml_context * c) { for (auto * t : c->created) delete t; delete c; }",
+                    "ggml_backend_buffer_type_t ggml_backend_buffer_get_type(ggml_backend_buffer_t b) { return b; }",
+                    "ggml_tensor * ggml_new_tensor_1d(ggml_context * c, ggml_type tp, std::int64_t n) {",
+                    "    auto * t = new ggml_tensor(); t->type = tp; t->ne[0] = n; t->nb[0] = 4; t->nb[1] = std::size_t(n) * 4;",
+                    "    t->storage.resize(std::size_t(n) * 4); t->data = t->storage.data(); c->created.push_back(t); return t;",
+                    "}",
+                    "void ggml_format_name(ggml_tensor *, const char *, ...) {}",
+                    "ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors_from_buft(ggml_context *, ggml_backend_buffer_type_t) { ++g_alloc_calls; return new MockBuffer{1, 0}; }",
+                    "void ggml_backend_buffer_set_usage(ggml_backend_buffer_t b, ggml_backend_buffer_usage u) { b->usage = u; }",
+                    "void ggml_backend_buffer_free(ggml_backend_buffer_t b) { ++g_free_calls; delete b; }",
+                    "std::size_t ggml_nbytes(const ggml_tensor * t) { return t->storage.size(); }",
+                    "void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, std::size_t off, std::size_t sz) { std::memcpy(dst, t->storage.data() + off, sz); }",
+                    "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, std::size_t off, std::size_t sz) { std::memcpy(t->storage.data() + off, src, sz); }",
+                    '#include "ple_precast_fusion.inc"',
+                    "struct LayerMock { ggml_tensor * ple_conv1d = nullptr; };",
+                    "int main() {",
+                    "    MockBuffer src_buf{7, 0};",
+                    "    ggml_tensor w1{};",
+                    "    w1.type = GGML_TYPE_BF16; w1.ne[0] = 2; w1.ne[1] = 3; w1.nb[0] = 2; w1.nb[1] = 4;",
+                    "    w1.buffer = &src_buf; w1.storage.resize(12); w1.data = w1.storage.data();",
+                    "    // Populate BF16 matrix [kern=2, hc_dim=3]: val(tap, ch) = (tap + 1) * 10.0f + ch",
+                    "    for (int ch = 0; ch < 3; ++ch) {",
+                    "        for (int tap = 0; tap < 2; ++tap) {",
+                    "            float fv = float((tap + 1) * 10 + ch);",
+                    "            std::uint32_t bits = 0; std::memcpy(&bits, &fv, 4);",
+                    "            std::uint16_t bf = static_cast<std::uint16_t>(bits >> 16);",
+                    "            std::memcpy(w1.storage.data() + ch * 4 + tap * 2, &bf, 2);",
+                    "        }",
+                    "    }",
+                    "    std::vector<LayerMock> layers(2);",
+                    "    layers[0].ple_conv1d = nullptr; // Layer 0 without PLE",
+                    "    layers[1].ple_conv1d = &w1;     // Layer 1 with PLE",
+                    "    if (g_ple_conv_cache.get_tap(layers, 0, 0, 2, 3) != nullptr) return 1;",
+                    "    ggml_tensor * t0 = g_ple_conv_cache.get_tap(layers, 1, 0, 2, 3);",
+                    "    ggml_tensor * t1 = g_ple_conv_cache.get_tap(layers, 1, 1, 2, 3);",
+                    "    if (!t0 || !t1 || g_alloc_calls != 1) return 2;",
+                    "    const auto * f0 = reinterpret_cast<const float *>(t0->storage.data());",
+                    "    const auto * f1 = reinterpret_cast<const float *>(t1->storage.data());",
+                    "    if (f0[0] != 10.0f || f0[1] != 11.0f || f0[2] != 12.0f) return 3;",
+                    "    if (f1[0] != 20.0f || f1[1] != 21.0f || f1[2] != 22.0f) return 4;",
+                    "    // Cached reuse does not reallocate.",
+                    "    if (g_ple_conv_cache.get_tap(layers, 1, 1, 2, 3) != t1 || g_alloc_calls != 1) return 5;",
+                    "    // Unsupported quantized conv1d weight fails closed to nullptr before allocating a new buffer.",
+                    "    MockBuffer qbuf{8, 0}; ggml_tensor wq = w1; wq.type = GGML_TYPE_Q8_0; wq.buffer = &qbuf;",
+                    "    std::vector<LayerMock> bad_layers = { {&wq} };",
+                    "    if (g_ple_conv_cache.get_tap(bad_layers, 0, 0, 2, 3) != nullptr || g_free_calls != 1 || g_alloc_calls != 1) return 6;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "ple_fusion_probe.exe"
             r_cc = subprocess.run(
                 [clangxx, "-std=c++20", f"-I{ROOT / 'native/app'}", str(probe_cpp), "-o", str(probe_exe)],
                 env=env,
