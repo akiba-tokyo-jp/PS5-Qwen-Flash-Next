@@ -48,11 +48,15 @@ runtime baseline:
   upload) for negligible recovery gain (**10.858 to 10.914 tok/s**); a
   zero-allocation 1-pass F32 CPU greedy sampler (`2a2_direct_greedy_sampler`),
   post-trunk `n_outputs = 0` short-circuit on non-final 32-token prefill chunks
-  (`3c_zero_output_mid_prefill`), and MoE `copy()` CPU lookup/timer micro-tuning
-  (`4b_moe_copy_hotpath`) remained neutral within measurement noise (**-100.6 ms /
-  -0.06%**, **+33.9 ms / +0.02%**, and **-6.9 ms / -0.004%** overall); SSD
-  next-layer relative-offset prefetch (`3a_relative_pread_prefetch`, 0 hits
-  across 138,770 SSD reads) regressed suite total by **+629.1 ms**; cost-gated
+  (`3c_zero_output_mid_prefill`), MoE `copy()` CPU lookup/timer micro-tuning
+  (`4b_moe_copy_hotpath`), and startup pre-warming of all 6 Direct-memory
+  checkpoint buffers (`4d_prewarmed_lean_checkpoints`) remained neutral within
+  measurement noise (**-100.6 ms / -0.06%**, **+33.9 ms / +0.02%**, **-6.9 ms /
+  -0.004%**, and **+112.7 ms / +0.07%** overall); SSD next-layer relative-offset
+  prefetch (`3a_relative_pread_prefetch`, 0 hits across 138,770 SSD reads) and
+  AVX2 non-temporal streaming stores (`_mm256_stream_si256`) for >=256 KiB Q2
+  expert uploads (`4e_avx2_nt_expert_upload`, 290,482 calls / 149.47 GB)
+  regressed suite total by **+629.1 ms** and **+2,135.9 ms**; cost-gated
   cache-only compact-rollback width-2 speculative decode
   (`3b_cache_only_speculative`, 30/40 accepted drafts, `R2` **18.670 tok/s**)
   drifted greedy parity (**11/17**) while regressing suite time by **+1,587.4 ms**;
