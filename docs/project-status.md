@@ -22,7 +22,7 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (retained across requests on a single inference worker thread) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token boundary & `kpool`-aligned turn-end snapshots) |
-| Steady-state serving path | `4c_request_scoped_gpu_boundary` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary) |
+| Steady-state serving path | `r3b_prefill_pipelined_vk` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions) |
 | Demanded source scratch | Existing bounded 8 MiB, four source lanes |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `872cc126…`, selected `cumulative-idle` |
@@ -46,27 +46,31 @@ and `kpool`-aligned turn-end cache `1a_turn_end_multislot`), lightweight
 steady-state stage synchronization omitting validation-only per-token stage
 journal `write`/`fsync` + boundary-memory probes (`2a_light_stage_sync`),
 lock-free inactive route-capture bypass plus all-cache-hit MoE layer fast-path
-(`2b_all_hit_layer_fastpath`), and request-scoped `DriverLifecycle`
+(`2b_all_hit_layer_fastpath`), request-scoped `DriverLifecycle`
 idle/retire/journal-`fsync` boundary coalescing
-(`4c_request_scoped_gpu_boundary`) were adopted after demonstrating exact-prefix,
+(`4c_request_scoped_gpu_boundary`), and canary-verified pipelined Vulkan
+submissions during multi-token (`>= 4`) prefill batches
+(`r3b_prefill_pipelined_vk`) were adopted after demonstrating exact-prefix,
 shared-prefix and interleaved multi-turn prefill/TTFT reductions plus ~27-36%
-decode throughput gains over `2_prefix_reuse` (exact-prefix **21.592 /
-21.634 tok/s**, single-turn mean **15.703 tok/s**) with **17/17** exact greedy
-token parity and clean in-place restart stability. Six Short-Tile shader and
-Strata `ST3` cache-wait
-variants, decode hot-expert freezing during long prefill
-(`1b_decode_expert_freeze`), a zero-allocation 1-pass CPU greedy sampler
-(`2a2_direct_greedy_sampler`), SSD next-layer relative-offset prefetch
-(`3a_relative_pread_prefetch`), cost-gated cache-only compact-rollback width-2
-speculative decode (`3b_cache_only_speculative`), post-trunk `n_outputs = 0`
-short-circuit on non-final prefill chunks (`3c_zero_output_mid_prefill`),
-canonical-32 multi-turn restore advancement (`4a_canonical_chain_multiturn`),
-MoE `copy()` CPU lookup/timer micro-tuning (`4b_moe_copy_hotpath`), startup
-Direct-memory checkpoint pre-warming (`4d_prewarmed_lean_checkpoints`), and
-AVX2 non-temporal streaming Q2 expert uploads (`4e_avx2_nt_expert_upload`) were
-benchmarked on live HTTP workloads and excluded because none added consistent
-net speedup with 17/17 exact greedy parity. See [performance](performance.md)
-and [application](application.md).
+decode throughput gains over `2_prefix_reuse` (exact-prefix **21.595 /
+21.693 tok/s**, single-turn mean **15.686 tok/s**, suite total **149,883.7 ms**)
+with **17/17** exact greedy token parity and clean in-place restart stability.
+Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
+freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
+1-pass CPU greedy sampler (`2a2_direct_greedy_sampler`), SSD next-layer
+relative-offset prefetch (`3a_relative_pread_prefetch`), cost-gated cache-only
+compact-rollback width-2 speculative decode (`3b_cache_only_speculative`),
+post-trunk `n_outputs = 0` short-circuit on non-final prefill chunks
+(`3c_zero_output_mid_prefill`), canonical-32 multi-turn restore advancement
+(`4a_canonical_chain_multiturn`), MoE `copy()` CPU lookup/timer micro-tuning
+(`4b_moe_copy_hotpath`), startup Direct-memory checkpoint pre-warming
+(`4d_prewarmed_lean_checkpoints`), AVX2 non-temporal streaming Q2 expert uploads
+(`4e_avx2_nt_expert_upload`), PS5 winsys spin/backoff + CS chunk reuse
+(`r1a_winsys_wait_and_submit_fastpath`), and Mesa NIR vector half-select + ACO
+bounded two-use recompute (`r2_compiler_vector_half_recompute`) were benchmarked
+on live HTTP workloads and excluded because none added consistent net speedup
+with 17/17 exact greedy parity. See [performance](performance.md) and
+[application](application.md).
 
 ## Historical 2026-11-05 Strata console session record
 

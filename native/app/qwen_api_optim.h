@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "vk_prefill_pipeline.h"
 
 #include "llama.h"
 #include "llama-batch.h"
@@ -28,8 +29,25 @@ namespace qwen_api_opt {
 inline std::atomic<bool> in_prefill{false};
 
 struct PrefillGuard {
-    PrefillGuard() { in_prefill.store(true, std::memory_order_relaxed); }
-    ~PrefillGuard() { in_prefill.store(false, std::memory_order_relaxed); }
+    std::uint8_t * ser_ptr_ = nullptr;
+    explicit PrefillGuard(std::size_t batch_tokens = 0) noexcept {
+        in_prefill.store(true, std::memory_order_relaxed);
+        if (batch_tokens >= 4) {
+            if (auto * p = qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_acquire)) {
+                if (*p == 1u) {
+                    *p = 0u;
+                    ser_ptr_ = p;
+                    qwen_app::g_vk_prefill_pipelined_batches.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    ~PrefillGuard() {
+        if (ser_ptr_) *ser_ptr_ = 1u;
+        in_prefill.store(false, std::memory_order_relaxed);
+    }
+    PrefillGuard(const PrefillGuard &) = delete;
+    PrefillGuard & operator=(const PrefillGuard &) = delete;
 };
 
 inline std::uint64_t query_available_direct_bytes() noexcept {
@@ -666,7 +684,7 @@ struct PrefixCacheHelper {
                 }
                 const auto count = std::uint32_t(std::min<std::size_t>(engine.prefill_tokens_, step_limit));
                 {
-                    qwen_api_opt::PrefillGuard pg;
+                    qwen_api_opt::PrefillGuard pg(count);
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
                 engine.position_ += count;

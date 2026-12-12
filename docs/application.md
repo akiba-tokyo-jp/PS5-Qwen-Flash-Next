@@ -42,7 +42,9 @@ Steady-state token generation omits the validation-only per-token stage observer
 (journal `write`/`fsync` and boundary-memory probes), coalesces `DriverLifecycle`
 idle/epoch-retirement/journal-`fsync` boundaries to one RAII
 `RequestGpuBoundary` per HTTP request (preserving immediate
-`qwen_native_driver_retain` fault protection), bypasses inactive route-capture
+`qwen_native_driver_retain` fault protection), pipelines Vulkan submissions
+during multi-token (`>= 4`) prefill batches while keeping 1-token decode
+serialized (`native/app/vk_prefill_pipeline.h`), bypasses inactive route-capture
 mutex locks in `completed_expert_routes.cpp`, and skips MoE miss-delivery
 scaffolding and 512-entry slot-map rescans on all-cache-hit layers while
 retaining startup and HTTP lifecycle stage reporting. Startup guards
@@ -98,7 +100,7 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`4c_request_scoped_gpu_boundary`) from retained native provenance receipts
+`r3b_prefill_pipelined_vk`) from retained native provenance receipts
 without contacting a console (`PS5_operations: 0`). It compiles the server entry,
 recompiles `native/app/completed_expert_routes.cpp` (lock-free inactive bypass)
 and the MoE cache fast-path (`SchedulerSlotMaps::try_skip_unchanged`), verifies

@@ -39,7 +39,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "4c_request_scoped_gpu_boundary") -> str:
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "r3b_prefill_pipelined_vk") -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -231,7 +231,15 @@ def rewrite_vfs_overlay(
             for item in roots
             if isinstance(item, dict)
         }
+        repo_priority_headers = {"scheduler_slot_maps.h", "vk_prefill_pipeline.h"}
+        for i, item in enumerate(roots):
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                base = item["name"].replace("\\", "/").rsplit("/", 1)[-1]
+                if base in repo_priority_headers and (app_include_dir / base).is_file():
+                    roots[i] = dict(item, **{"external-contents": (app_include_dir / base).resolve().as_posix()})
         for hdr in sorted(p1_source_dir.glob("*.h")):
+            if hdr.name in repo_priority_headers:
+                continue
             if (app_include_dir / hdr.name).is_file():
                 virt_name = f"{target_prefix}/{hdr.name}"
                 if virt_name.lower() not in mapped_names:
@@ -475,7 +483,7 @@ def main() -> None:
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
-    parser.add_argument("--arm", default="4c_request_scoped_gpu_boundary", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--arm", default="r3b_prefill_pipelined_vk", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -504,7 +512,14 @@ def main() -> None:
 
     api_overlay = out_dir / "api_headers"
     api_overlay.mkdir(parents=True, exist_ok=True)
-    for header_name in ("openai_server.h", "qwen_api_optim.h", "llama_engine.h", "model_identity_namespace.h", "scheduler_slot_maps.h"):
+    for header_name in (
+        "openai_server.h",
+        "qwen_api_optim.h",
+        "llama_engine.h",
+        "model_identity_namespace.h",
+        "scheduler_slot_maps.h",
+        "vk_prefill_pipeline.h",
+    ):
         shutil.copy2(app_inc / header_name, api_overlay / header_name)
 
     p1_dir = prov / "P1-entry-source-65235"

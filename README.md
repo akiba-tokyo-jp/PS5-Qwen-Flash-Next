@@ -20,26 +20,26 @@ HTTP/SSE server** (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
 runtime baseline:
 
 * **Adopted (Stage 1, Stage 2, Stage 1A multi-slot, Stage 2A lightweight stage
-  sync, Stage 2B all-hit layer fast-path & Stage 4C request-scoped GPU
-  boundary)**: single-worker resident expert-cache retention with multi-token
-  prefill logit cropping, a **6-slot PS5 Direct-memory prefix/turn-end checkpoint
-  cache with canonical 32-token boundary alignment** (`1a_turn_end_multislot`),
-  **omission of per-token stage-journal `write`/`fsync` + boundary-memory probes**
-  (`2a_light_stage_sync`), **lock-free inactive route-capture bypass plus
-  all-cache-hit MoE layer fast-path** (`2b_all_hit_layer_fastpath`), and
-  **request-scoped driver boundary coalescing** (`4c_request_scoped_gpu_boundary`,
-  reducing `DriverLifecycle` `device_wait_idle`/epoch-retirement/journal-`fsync`
-  boundaries from per-token/per-batch to once per HTTP request while preserving
-  immediate `qwen_native_driver_retain` fault protection). On the 17-case
-  single-turn / interleaved 2-session multi-turn / post-long-prefill recovery
-  suite with **17/17 exact greedy token parity**, multi-turn follow-up prefill
-  drops from **43,810.9 ms to 24,031.3 ms** (reused tokens **524/1,344 to
-  876/1,344**), single-turn mean decode rises from **11.982 to 15.703 tok/s**
-  (warm/exact mean **13.830 to 18.858 tok/s**, exact-prefix `R2`/`R4` **21.592 /
-  21.634 tok/s**; multi-turn mean **10.987 to 13.938 tok/s**; post-long-prefill
-  recovery `LP3`/`LP4` **10.841 / 11.595 to 13.639 / 14.874 tok/s**), and total
-  suite time drops from **183,169.0 ms to 150,884.5 ms** (**-32,284.5 ms /
-  -17.63%**).
+  sync, Stage 2B all-hit layer fast-path, Stage 4C request-scoped GPU boundary &
+  Phase R3B prefill-pipelined Vulkan submissions)**: single-worker resident
+  expert-cache retention with multi-token prefill logit cropping, a **6-slot PS5
+  Direct-memory prefix/turn-end checkpoint cache with canonical 32-token boundary
+  alignment** (`1a_turn_end_multislot`), **omission of per-token stage-journal
+  `write`/`fsync` + boundary-memory probes** (`2a_light_stage_sync`),
+  **lock-free inactive route-capture bypass plus all-cache-hit MoE layer
+  fast-path** (`2b_all_hit_layer_fastpath`), **request-scoped driver boundary
+  coalescing** (`4c_request_scoped_gpu_boundary`), and **canary-verified
+  pipelined Vulkan submissions during multi-token (`>= 4`) prefill batches while
+  keeping 1-token decode serialized** (`r3b_prefill_pipelined_vk`). On the
+  17-case single-turn / interleaved 2-session multi-turn / post-long-prefill
+  recovery suite with **17/17 exact greedy token parity**, multi-turn follow-up
+  prefill drops from **43,810.9 ms to 23,794.7 ms** (reused tokens **524/1,344 to
+  876/1,344**), single-turn mean decode rises from **11.982 to 15.686 tok/s**
+  (warm/exact mean **13.830 to 18.875 tok/s**, exact-prefix `R2`/`R4` **21.595 /
+  21.693 tok/s**; multi-turn mean **10.987 to 13.925 tok/s**; post-long-prefill
+  recovery `LP3`/`LP4` **10.841 / 11.595 to 13.571 / 14.880 tok/s**; 761-token
+  long prefill **39,954.8 to 39,422.2 ms / 19.30 tok/s**), and total suite time
+  drops from **183,169.0 ms to 149,883.7 ms** (**-33,285.3 ms / -18.17%**).
 * **Evaluated and not adopted**: six Short-Tile shader (`1row`, `1or2`,
   2-module and 7-module) and Strata `ST3` cache-wait (`group`, `readback`)
   variants proved neutral or slower than `2_prefix_reuse`; decode hot-expert
@@ -49,15 +49,17 @@ runtime baseline:
   zero-allocation 1-pass F32 CPU greedy sampler (`2a2_direct_greedy_sampler`),
   post-trunk `n_outputs = 0` short-circuit on non-final 32-token prefill chunks
   (`3c_zero_output_mid_prefill`), MoE `copy()` CPU lookup/timer micro-tuning
-  (`4b_moe_copy_hotpath`), and startup pre-warming of all 6 Direct-memory
-  checkpoint buffers (`4d_prewarmed_lean_checkpoints`) remained neutral within
-  measurement noise (**-100.6 ms / -0.06%**, **+33.9 ms / +0.02%**, **-6.9 ms /
-  -0.004%**, and **+112.7 ms / +0.07%** overall); SSD next-layer relative-offset
-  prefetch (`3a_relative_pread_prefetch`, 0 hits across 138,770 SSD reads) and
-  AVX2 non-temporal streaming stores (`_mm256_stream_si256`) for >=256 KiB Q2
-  expert uploads (`4e_avx2_nt_expert_upload`, 290,482 calls / 149.47 GB)
-  regressed suite total by **+629.1 ms** and **+2,135.9 ms**; cost-gated
-  cache-only compact-rollback width-2 speculative decode
+  (`4b_moe_copy_hotpath`), startup pre-warming of all 6 Direct-memory checkpoint
+  buffers (`4d_prewarmed_lean_checkpoints`), PS5 winsys spin/backoff + CS chunk
+  reuse (`r1a_winsys_wait_and_submit_fastpath`), and Mesa NIR vector half-select
+  + ACO bounded two-use recompute (`r2_compiler_vector_half_recompute`) remained
+  neutral within measurement noise (**-100.6 ms**, **+33.9 ms**, **-6.9 ms**,
+  **+112.7 ms**, **+464.6 ms**, and **-23.8 ms** overall); SSD next-layer
+  relative-offset prefetch (`3a_relative_pread_prefetch`, 0 hits across 138,770
+  SSD reads) and AVX2 non-temporal streaming stores (`_mm256_stream_si256`) for
+  >=256 KiB Q2 expert uploads (`4e_avx2_nt_expert_upload`, 290,482 calls /
+  149.47 GB) regressed suite total by **+629.1 ms** and **+2,135.9 ms**;
+  cost-gated cache-only compact-rollback width-2 speculative decode
   (`3b_cache_only_speculative`, 30/40 accepted drafts, `R2` **18.670 tok/s**)
   drifted greedy parity (**11/17**) while regressing suite time by **+1,587.4 ms**;
   and advancing canonical-32 chains across non-aligned multi-turn restores
@@ -72,7 +74,7 @@ disabled, and private provenance inputs remain outside Git. See
 
 ## Measured performance
 
-### OpenAI-compatible HTTP/SSE server (`4c_request_scoped_gpu_boundary`, 2026-12-12)
+### OpenAI-compatible HTTP/SSE server (`r3b_prefill_pipelined_vk`, 2026-12-12)
 
 On dedicated PS5 Title `PPSA99191` (`qwen3.8-flash-next`, `n_ctx = 2048`,
 17-request live HTTP suite with **17/17 exact greedy token parity** against
@@ -80,14 +82,14 @@ the `2_prefix_reuse` control):
 
 | Workload regime | Prompt / reuse | Prefill | Decode rate / suite total |
 | --- | --- | ---: | ---: |
-| Cold application cache (`R0_cold`) | 67 tok (0 reused) | 6,467.0 ms | **11.086 tok/s** |
-| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | 2,544.4 / 13,985.8 ms | **13.876 / 12.679 tok/s** |
-| Exact-prefix checkpoint hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **22.1 / 22.9 ms** | **21.592 / 21.634 tok/s** |
-| Shared-prefix checkpoint hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,692.1 ms** | **13.349 tok/s** |
-| Single-turn 6-case mean / warm-exact mean | 6 single-turn cases | — | **15.703 / 18.858 tok/s** |
-| Interleaved 2-session multi-turn (4 follow-ups, 6 turns) | 876 / 1,344 follow-up tok reused | **24,031.3 ms** (-45.1%) | **13.938 tok/s** |
-| 761-token long-prefill shock (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok shock -> 49 / 50 tok | 39,721.2 ms (**19.16 tok/s**) | **13.639 / 14.874 tok/s** |
-| Full 17-request HTTP suite total | 17 requests | — | **150,884.5 ms** (-17.63%) |
+| Cold application cache (`R0_cold`) | 67 tok (0 reused) | 6,433.8 ms | **11.044 tok/s** |
+| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | 2,512.9 / 13,849.1 ms | **13.819 / 12.625 tok/s** |
+| Exact-prefix checkpoint hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **22.1 / 23.0 ms** | **21.595 / 21.693 tok/s** |
+| Shared-prefix checkpoint hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,655.6 ms** | **13.338 tok/s** |
+| Single-turn 6-case mean / warm-exact mean | 6 single-turn cases | — | **15.686 / 18.875 tok/s** |
+| Interleaved 2-session multi-turn (4 follow-ups, 6 turns) | 876 / 1,344 follow-up tok reused | **23,794.7 ms** (-45.7%) | **13.925 tok/s** |
+| 761-token long-prefill shock (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok shock -> 49 / 50 tok | 39,422.2 ms (**19.30 tok/s**) | **13.571 / 14.880 tok/s** |
+| Full 17-request HTTP suite total | 17 requests | — | **149,883.7 ms** (-18.17%) |
 
 ### Underlying R1 + P1 engine baseline (2026-11-02)
 

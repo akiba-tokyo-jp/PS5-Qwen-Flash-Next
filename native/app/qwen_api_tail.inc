@@ -59,6 +59,10 @@
                 {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
                 {"available_flexible_bytes", qwen_api_opt::query_available_flexible_bytes()}
             };
+            ex["vk_prefill_pipeline"] = {
+                {"bound", qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_relaxed) != nullptr},
+                {"pipelined_batches", qwen_app::g_vk_prefill_pipelined_batches.load(std::memory_order_relaxed)}
+            };
             if (engine) {
                 if (const auto c = engine->expert_cache_metrics()) {
                     ex["expert_cache"] = {{"hits", c->hits}, {"misses", c->misses},
