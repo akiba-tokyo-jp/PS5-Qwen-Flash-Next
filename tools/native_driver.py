@@ -16,10 +16,19 @@ from driver_inputs import sha, validate_driver
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE_MEMBERS = {("radv_shader.c.o", 0), ("winsys_ps5_radv_ps5_winsys.c.o", 0)}
+ALLOWED_DRIVER_PROFILES = {"cumulative-idle", "cumulative-gl2-mid-split"}
 NATIVE_PLATFORM = ("radv_ps5_platform_native.o", 0)
 GENERIC_PLATFORM = ("winsys_ps5_radv_ps5_platform.c.o", 0)
 NATIVE_COMPATIBILITY = {("radv_device.c.o", 0), ("radv_device_memory.c.o", 0),
                         ("radv_physical_device.c.o", 0)}
+COLD_TABLE_MEMBERS = {
+    ("ac_parse_ib.c.o", 0),
+    ("meson-generated_.._nir_opt_algebraic.c.o", 0),
+    ("radix_sort_radix_sort_u64.c.o", 0),
+    ("radix_sort_radix_sort_u96.c.o", 0),
+    ("radv_acceleration_structure.c.o", 0),
+}
+PROTECTED_CLIENT_MEMBERS = NATIVE_COMPATIBILITY | COLD_TABLE_MEMBERS | {NATIVE_PLATFORM, GENERIC_PLATFORM}
 
 
 def read_archive(path):
@@ -91,26 +100,37 @@ def hashes(index):
     return {key: row["sha256"] for key, row in index.items()}
 
 
-def check_plan(base, reference, selected):
+def _normalize_profile_members(expected_members):
+    members_set = {tuple(item) for item in expected_members}
+    if not (PROFILE_MEMBERS <= members_set):
+        raise ValueError("Selected profile must include the base compiler and winsys driver members")
+    if not members_set.isdisjoint(PROTECTED_CLIENT_MEMBERS):
+        raise ValueError("Selected profile must not overwrite protected native compatibility or cold-table members")
+    return members_set
+
+
+def check_plan(base, reference, selected, expected_members=PROFILE_MEMBERS):
+    members_set = _normalize_profile_members(expected_members)
     if not (len(base) == len(reference) == len(selected) == 704):
         raise ValueError("Expected exactly 704 ELF member occurrences")
     if selected.keys() != reference.keys() or {
-            key for key in selected if selected[key] != reference[key]} != PROFILE_MEMBERS:
-        raise ValueError("Selected profile must change exactly the two pinned driver members")
+            key for key in selected if selected[key] != reference[key]} != members_set:
+        raise ValueError("Selected profile must change exactly the pinned driver members")
     if base.keys() - reference.keys() != {NATIVE_PLATFORM} or reference.keys() - base.keys() != {GENERIC_PLATFORM}:
         raise ValueError("Native platform member identity differs")
     if {key for key in base.keys() & reference.keys() if base[key] != reference[key]} != NATIVE_COMPATIBILITY:
         raise ValueError("Native compatibility member set differs")
-    if any(base[key] != reference[key] for key in PROFILE_MEMBERS):
+    if any(base[key] != reference[key] for key in members_set):
         raise ValueError("Native base profile members are not pristine")
 
 
-def verify_composition(before, after, selected):
+def verify_composition(before, after, selected, expected_members=PROFILE_MEMBERS):
+    members_set = _normalize_profile_members(expected_members)
     if before.keys() != after.keys():
         raise ValueError("Composition changed member occurrence identities")
     changed = {key for key in before if before[key] != after[key]}
-    if changed != PROFILE_MEMBERS or any(after[key] != selected[key] for key in PROFILE_MEMBERS):
-        raise ValueError("Composition must preserve all 702 native members and copy exact selected members")
+    if changed != members_set or any(after[key] != selected[key] for key in members_set):
+        raise ValueError("Composition must preserve all untouched native members and copy exact selected members")
 
 
 def _compose(native_base, reference, selected, native_lock, llvm_ar, out, timeout_seconds=600):
@@ -121,18 +141,22 @@ def _compose(native_base, reference, selected, native_lock, llvm_ar, out, timeou
     before_digests = [sha(path) for path in paths]
     if before_digests[:2] != [native_lock["base_archive_sha256"], native_lock["reference_archive_sha256"]]:
         raise ValueError("Native base or original reference digest mismatch")
-    if before_digests[2] != selected["archive_sha256"] or selected["profile"] != "cumulative-idle":
+    if before_digests[2] != selected["archive_sha256"] or selected["profile"] not in ALLOWED_DRIVER_PROFILES:
         raise ValueError("Selected driver profile digest mismatch")
+    expected_members = _normalize_profile_members(
+        selected.get("changed_members", [list(key) for key in sorted(PROFILE_MEMBERS)])
+    )
+    preserved_count = 704 - len(expected_members)
     print("Native base, reference and selected profile digests matched", flush=True)
     base, ref, donor = [read_archive(path) for path in paths]
-    check_plan(hashes(base), hashes(ref), hashes(donor))
-    print("704-member plan admitted; 702 native member occurrences will be preserved", flush=True)
+    check_plan(hashes(base), hashes(ref), hashes(donor), expected_members)
+    print(f"704-member plan admitted; {preserved_count} native member occurrences will be preserved", flush=True)
     out.mkdir(parents=True, exist_ok=False)
     archive = out / "libvulkan_radeon.native-candidate.a"
     shutil.copyfile(native_base, archive)
     objects = []
     with paths[2].open("rb") as stream:
-        for key in sorted(PROFILE_MEMBERS):
+        for key in sorted(expected_members):
             entry = donor[key]
             stream.seek(entry["offset"])
             content = stream.read(entry["bytes"])
@@ -160,14 +184,14 @@ def _compose(native_base, reference, selected, native_lock, llvm_ar, out, timeou
     status.write_text(json.dumps({"phase": "verifying_composition", "console_access": False,
                                  "accepted_manifest_published": False}) + "\n")
     after = read_archive(archive)
-    verify_composition(hashes(base), hashes(after), hashes(donor))
+    verify_composition(hashes(base), hashes(after), hashes(donor), expected_members)
     if before_digests != [sha(path) for path in paths]:
         raise ValueError("A composition input changed during archiving")
     receipt = {"schema": "ps5-qwen-native-driver-candidate-v1", "selected_driver": selected,
                "base_archive_sha256": before_digests[0], "reference_archive_sha256": before_digests[1],
                "archive_path": str(archive), "archive_sha256": sha(archive),
-               "changed_members": [list(key) for key in sorted(PROFILE_MEMBERS)],
-               "native_members_preserved": 702, "native_frontend_integrated": False,
+               "changed_members": [list(key) for key in sorted(expected_members)],
+               "native_members_preserved": preserved_count, "native_frontend_integrated": False,
                "native_compatibility_members": [list(key) for key in sorted(NATIVE_COMPATIBILITY | {NATIVE_PLATFORM})],
                "members": [{"name": key[0], "occurrence": key[1], "sha256": row["sha256"]}
                            for key, row in after.items()],
@@ -194,6 +218,68 @@ def compose(native_base, reference, selected, native_lock, llvm_ar, out, timeout
                 "phase": "failed", "error_type": type(error).__name__,
                 "console_access": False, "accepted_manifest_published": False}) + "\n")
         raise
+
+
+def overlay_cold_tables_archive(cold_tables_archive, donor_archive, changed_members, llvm_ar, out_dir,
+                                native_platform_object=None, env=None):
+    """Overlay validated shared-driver profile members onto the native cold-tables archive."""
+    cold_tables_archive = Path(cold_tables_archive).resolve()
+    donor_archive = Path(donor_archive).resolve()
+    out_dir = Path(out_dir).resolve()
+    expected_members = _normalize_profile_members(changed_members)
+    before = read_archive(cold_tables_archive)
+    donor = read_archive(donor_archive)
+    if len(before) != 704 or len(donor) != 704:
+        raise ValueError("Expected 704 member occurrences in cold-tables and donor archives")
+    if before.keys() - donor.keys() != {NATIVE_PLATFORM} or donor.keys() - before.keys() != {GENERIC_PLATFORM}:
+        raise ValueError("Cold-tables archive must retain native platform replacement")
+    stage_dir = out_dir / "driver_overlay"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    objects = []
+    with donor_archive.open("rb") as stream:
+        for key in sorted(expected_members):
+            entry = donor[key]
+            stream.seek(entry["offset"])
+            content = stream.read(entry["bytes"])
+            if hashlib.sha256(content).hexdigest() != entry["sha256"]:
+                raise ValueError("Selected donor member digest changed during extraction")
+            obj_path = stage_dir / key[0]
+            obj_path.write_bytes(content)
+            objects.append(obj_path)
+    allowed_keys = set(expected_members)
+    if native_platform_object is not None:
+        plat_obj = Path(native_platform_object).resolve()
+        if plat_obj.name != NATIVE_PLATFORM[0]:
+            raise ValueError(f"Expected {NATIVE_PLATFORM[0]}, got {plat_obj.name}")
+        objects.append(plat_obj)
+        allowed_keys.add(NATIVE_PLATFORM)
+    target_archive = out_dir / "libvulkan-cold-tables.selected.a"
+    shutil.copy2(cold_tables_archive, target_archive)
+    proc = subprocess.run(
+        [str(llvm_ar), "r", str(target_archive), *map(str, objects)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"llvm-ar driver overlay failed ({proc.returncode}): {proc.stderr}")
+    after = read_archive(target_archive)
+    if before.keys() != after.keys():
+        raise ValueError("Driver overlay altered archive member occurrence keys")
+    before_h, after_h, donor_h = hashes(before), hashes(after), hashes(donor)
+    for key in before_h:
+        if key not in allowed_keys and before_h[key] != after_h[key]:
+            raise ValueError(f"Driver overlay altered protected member {key}")
+    for key in expected_members:
+        if after_h[key] != donor_h[key]:
+            raise ValueError(f"Driver overlay member {key} does not match selected donor")
+    if native_platform_object is not None and after_h[NATIVE_PLATFORM] != sha(native_platform_object):
+        raise ValueError("Driver overlay native platform object digest mismatch")
+    actually_changed = sorted(key[0] for key in before_h if before_h[key] != after_h[key])
+    return target_archive, actually_changed
 
 
 def validate_native_platform(manifest_path, selected, native_lock):

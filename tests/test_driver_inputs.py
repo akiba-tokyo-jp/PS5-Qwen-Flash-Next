@@ -83,6 +83,16 @@ class DriverInputs(unittest.TestCase):
         self.save_manifest()
         with self.assertRaisesRegex(ValueError, "provenance"): self.validate()
 
+    def test_scoped_cache_capability_mismatch_is_rejected(self):
+        self.profile["profile_scoped_cache_isolation_supported"] = False
+        self.selected["profile_scoped_cache_isolation_supported"] = True
+        self.save_manifest()
+        with self.assertRaisesRegex(ValueError, "scoped-cache"):
+            self.validate()
+        self.profile["profile_scoped_cache_isolation_supported"] = True
+        self.save_manifest()
+        self.assertTrue(self.validate()["profile_scoped_cache_isolation_supported"])
+
 
 if __name__ == "__main__":
     unittest.main()

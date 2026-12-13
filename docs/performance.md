@@ -2,11 +2,11 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`n4b_ple_precast_and_joined_kv_fusion`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`d1b_radv_mid_split_gl2_retention`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
-`n4b_ple_precast_and_joined_kv_fusion`). Results come from bounded native validation and
+`n4b_ple_precast_and_joined_kv_fusion` + `d1b_radv_mid_split_gl2_retention`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -153,7 +153,9 @@ and PLE fusion) extensions:
 | `n3a_confidence_gated_resident_tail_routing` | 17 / 17 | 15.732 / 18.803 tok/s | 18,087.4 ms / 13.993 tok/s | 25.72 tok/s / 50,394.6 MB | 13.741 / 15.050 tok/s | 123,339.1 ms | Rejected (neutral) |
 | `n3b_k4_expert_routing_screen` | 0 / 17 | 14.287 / 16.836 tok/s | 13,194.5 ms / 12.324 tok/s | 33.99 tok/s / 31,965.7 MB | 9.818 / 12.322 tok/s | 117,019.5 ms | Rejected |
 | `n4a_elide_unused_rs_rollback_copies` | **17 / 17** | 15.867 / 18.987 tok/s | 18,057.3 ms / 14.114 tok/s | 25.71 tok/s / 50,394.6 MB | 13.817 / 15.098 tok/s | 122,717.5 ms | Extended in N4B |
-| `n4b_ple_precast_and_joined_kv_fusion` | **17 / 17** | **15.897 / 19.053 tok/s** | **18,092.8 ms** / **14.131 tok/s** | **25.70 tok/s** / 50,394.6 MB | **13.828 / 15.173 tok/s** | **122,706.4 ms** | **Adopted (Phase N4B)** |
+| `n4b_ple_precast_and_joined_kv_fusion` | **17 / 17** | 15.897 / 19.053 tok/s | 18,092.8 ms / 14.131 tok/s | 25.70 tok/s / 50,394.6 MB | 13.828 / 15.173 tok/s | 122,706.4 ms | Adopted (Phase N4B) |
+| `d1_radv_light_eop_and_icache` | **17 / 17** | 16.068 / 19.293 tok/s | 18,064.7 ms / 14.277 tok/s | 25.73 tok/s / 50,394.6 MB | 13.978 / 15.329 tok/s | 122,367.6 ms | Extended in D1B |
+| `d1b_radv_mid_split_gl2_retention` | **17 / 17** | **16.182 / 19.442 tok/s** | **18,049.6 ms** / **14.354 tok/s** | **25.74 tok/s** / 50,394.6 MB | **14.037 / 15.421 tok/s** | **122,247.0 ms** | **Adopted (Phase D1B)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -305,7 +307,19 @@ parity while lifting exact-prefix decode to **21.795 / 21.846 tok/s**
 (**25.290 tok/s** once fully warm; Cohort A mean **15.897**, warm/exact mean
 **19.053 tok/s**; Cohort B mean **14.131 tok/s**; Cohort C recovery **13.828 /
 15.173 tok/s**; `R0_cold` prefill **4,989.2 ms**) and lowering 17-case suite
-total to **122,706.4 ms** (**-60,462.6 ms / -33.01%** vs `0_baseline`).
+total to **122,706.4 ms** (**-60,462.6 ms / -33.01%** vs `0_baseline`). Building
+on `n4b`, Phase D1 evaluated two RADV completion and queue-preamble refinements
+(`PS5-Vulkan-Inference` `cumulative-gl2-mid-split`, `9b7c45d8…`): `d1_radv_light_eop_and_icache`
+retired unobserved queue submissions (`signal_count == 0`) with `BOTTOM_OF_PIPE_TS`
+`GCR=0x000`, emitted `GCR=0x200` (`GL2_WB` without `GL2_INV`) on signaled
+submissions, and omitted redundant non-waiting `INV_ICACHE` (**17 / 17**,
+**122,367.6 ms**, `-338.8 ms`), and **`d1b_radv_mid_split_gl2_retention`**
+added an ABI-preserving per-queue `mid_chain_preamble_cs` retaining shared `GL2`
+(`INV_SCACHE | INV_VCACHE` without `INV_L2`) across non-waiting consecutive
+mid-chain submissions, lowering 17-case suite total to **122,247.0 ms**
+(**-459.4 ms** vs `n4b`, **-60,922.0 ms / -33.26%** vs `0_baseline`) with
+**17 / 17** exact greedy parity and exact-prefix decode `R2`/`R4` at **22.250 /
+22.169 tok/s**.
 
 ## New results
 

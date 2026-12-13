@@ -72,7 +72,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "n4b_ple_precast_and_joined_kv_fusion"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "d1b_radv_mid_split_gl2_retention"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
         self.assertIn("ctx_params.n_rs_seq = 0;", out_default)
@@ -192,6 +192,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             "D:/old/58b802f609c8221b-capture.o",
             "D:/old/9ff5e9628df23bea-cache.o",
             "D:/old/P1-bd7f0537af692d66-model_graph.o",
+            "D:/old/b427b2134d4e447a-libvulkan-cold-tables.a",
             "C:/missing/retained_lib.a",
             "-o",
             "D:/old/pie.elf",
@@ -206,6 +207,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             capture_obj=Path("D:/out/capture.o"),
             cache_obj=Path("D:/out/cache.o"),
             model_graph_obj=Path("D:/out/model_graph.o"),
+            driver_archive=Path("D:/out/libvulkan-cold-tables.selected.a"),
         )
         self.assertIn("--wrap=llama_process", ld)
         self.assertIn("--wrap=open", ld)
@@ -220,6 +222,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn(str(Path("D:/out/capture.o")), ld)
         self.assertIn(str(Path("D:/out/cache.o")), ld)
         self.assertIn(str(Path("D:/out/model_graph.o")), ld)
+        self.assertIn(str(Path("D:/out/libvulkan-cold-tables.selected.a")), ld)
         self.assertIn("D:/retained/retained_lib.a", ld)
 
     def test_transform_cache_all_hit_fastpath_and_fail_closed(self) -> None:

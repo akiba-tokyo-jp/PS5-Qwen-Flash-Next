@@ -39,6 +39,11 @@ def validate_driver(root, manifest_path, selected):
     }
     if selected["persistent_caches_enabled"] or any(profile.get(key) != value for key, value in required.items()):
         raise ValueError("Driver profile or cache policy does not match the integration contract")
+    if "profile_scoped_cache_isolation_supported" in selected and (
+        bool(profile.get("profile_scoped_cache_isolation_supported", False))
+        != bool(selected["profile_scoped_cache_isolation_supported"])
+    ):
+        raise ValueError("Driver profile scoped-cache capability differs from the dependency lock")
     if sorted(profile["changed_members"]) != sorted(selected["changed_members"]) or profile["patches"] != selected["patches"]:
         raise ValueError("Driver profile member or patch provenance differs")
     archive = manifest_path.parent / "libvulkan_radeon.experimental.a"
@@ -49,4 +54,5 @@ def validate_driver(root, manifest_path, selected):
             "mesa_revision": profile["mesa_commit"], "archive_path": str(archive), "archive_sha256": digest,
             "profile_manifest_path": str(manifest_path), "profile_manifest_sha256": sha(manifest_path),
             "persistent_caches_disabled_required": True, "capture_isa": profile["capture_isa"],
+            "profile_scoped_cache_isolation_supported": bool(profile.get("profile_scoped_cache_isolation_supported", False)),
             "changed_members": profile["changed_members"], "source_files": selected["source_files"]}
