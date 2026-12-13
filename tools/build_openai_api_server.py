@@ -26,7 +26,7 @@ import resident_upload_copy
 from shader_storage import elf_objects
 
 DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11"
-DEFAULT_ARM = "c2_c6_wave64_router_qsa_pairs_primary_preadv"
+DEFAULT_ARM = "g1_g4_inplace_rs_and_zero_copy_views"
 
 IMPORT_STUBS = (
     "libSceAgc.so",
@@ -1698,6 +1698,62 @@ def transform_graph_single_split_decode_router(graph_text: str) -> str:
     return out
 
 
+def transform_graph_inplace_recurrent_state_view(graph_text: str) -> str:
+    """Return a zero-copy in-place ggml_view_2d of recurrent/conv state in build_rs when s_copy(0) == rs_head."""
+    out = _require_replace(
+        graph_text,
+        "    if (s_copy) {\n        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));",
+        "    if (s_copy && s_copy->buffer) {\n        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));",
+        "graph_rs_set_input_unused_s_copy_guard",
+    )
+    out = _require_replace(
+        out,
+        "    if (inp_rs->s_copy) {\n        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));",
+        "    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {\n        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));",
+        "graph_hybrid_set_input_unused_s_copy_guard",
+        count=3,
+    )
+    old_hyb_reuse = "    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();"
+    new_hyb_reuse = "\n".join([
+        "    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();",
+        '    const bool prev_hyb_rs_self = (std::strcmp(ggml_get_name(inp_rs->s_copy), "rs_s_copy_self") == 0);',
+        "    const bool next_hyb_rs_self = (mctx->get_recr()->get_n_rs() == 1 && params.ubatch.n_seqs == 1 &&",
+        "                                   mctx->get_recr()->get_rs_z() < 0 && mctx->get_recr()->s_copy(0) == (int32_t) mctx->get_recr()->get_head());",
+        "    res &= (prev_hyb_rs_self == next_hyb_rs_self);",
+    ])
+    out = _require_replace(out, old_hyb_reuse, new_hyb_reuse, "graph_hybrid_can_reuse_self", count=3)
+
+    old_rs_inp = '    ggml_set_name(inp->s_copy, "rs_s_copy");'
+    new_rs_inp = "\n".join([
+        "    const bool qwen_rs_inplace_self = (n_rs == 1 && n_seqs == 1 && mctx_cur->get_rs_z() < 0 &&",
+        "                                       mctx_cur->s_copy(0) == (int32_t) mctx_cur->get_head());",
+        '    ggml_set_name(inp->s_copy, qwen_rs_inplace_self ? "rs_s_copy_self" : "rs_s_copy");',
+    ])
+    out = _require_replace(out, old_rs_inp, new_rs_inp, "graph_rs_inp_tag_self")
+
+    old_rs_reuse = "    res &= rs_z == mctx->get_rs_z();"
+    new_rs_reuse = "\n".join([
+        "    res &= rs_z == mctx->get_rs_z();",
+        '    const bool prev_rs_self = (std::strcmp(ggml_get_name(s_copy), "rs_s_copy_self") == 0);',
+        "    const bool next_rs_self = (mctx->get_n_rs() == 1 && params.ubatch.n_seqs == 1 &&",
+        "                               mctx->get_rs_z() < 0 && mctx->s_copy(0) == (int32_t) mctx->get_head());",
+        "    res &= (prev_rs_self == next_rs_self);",
+    ])
+    out = _require_replace(out, old_rs_reuse, new_rs_reuse, "graph_rs_can_reuse_self")
+
+    old_build_rs = "    ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);"
+    new_build_rs = "\n".join([
+        "    ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);",
+        "    if (!get_state_rows && n_seqs == 1 && n_rs == 1 && rs_zero < 0 && state_copy &&",
+        '        std::strcmp(ggml_get_name(state_copy), "rs_s_copy_self") == 0) {',
+        "        ggml_tensor * direct_state = ggml_view_2d(ctx0, states, state_size, 1, states->nb[1], (size_t) rs_head * states->nb[1]);",
+        "        ggml_build_forward_expand(gf, direct_state);",
+        "        return direct_state;",
+        "    }",
+    ])
+    return _require_replace(out, old_build_rs, new_build_rs, "graph_build_rs_inplace_view")
+
+
 def build_llama_graph_compile_command(
     orig_command: list[str],
     graph_cpp: Path,
@@ -2066,6 +2122,55 @@ def transform_model_graph_qsa_and_decode_pairs(post_trunk_text: str) -> str:
     return _require_replace(out, old_shexp, new_shexp, "join_shexp_gate_up")
 
 
+def transform_model_graph_zero_copy_decode_views(post_trunk_text: str) -> str:
+    """Elide 444 redundant GGML_OP_CONT (CPY) dispatches per decode token across build_hc_mix, build_ple, and build_qsa_sel."""
+    out = _require_replace(
+        post_trunk_text,
+        "    ggml_tensor * lo=joined_result ? ggml_cont(ctx0,ggml_view_2d(ctx0,joined_result,w_down->ne[1],nt,joined_result->nb[1],0)) : build_lora_mm(w_down,xn);",
+        "    ggml_tensor * lo=joined_result ? (nt == 1 ? ggml_view_2d(ctx0,joined_result,w_down->ne[1],1,static_cast<size_t>(w_down->ne[1])*sizeof(float),0) : ggml_cont(ctx0,ggml_view_2d(ctx0,joined_result,w_down->ne[1],nt,joined_result->nb[1],0))) : build_lora_mm(w_down,xn);",
+        "hc_mix_lo_zero_copy_nt1",
+    )
+    out = _require_replace(
+        out,
+        "        *inject=joined_result ? ggml_cont(ctx0,ggml_view_2d(ctx0,joined_result,hc,nt,joined_result->nb[1],w_down->ne[1]*sizeof(float))) : build_lora_mm(w_inject,xn);",
+        "        *inject=joined_result ? (nt == 1 ? ggml_view_2d(ctx0,joined_result,hc,1,static_cast<size_t>(hc)*sizeof(float),w_down->ne[1]*sizeof(float)) : ggml_cont(ctx0,ggml_view_2d(ctx0,joined_result,hc,nt,joined_result->nb[1],w_down->ne[1]*sizeof(float)))) : build_lora_mm(w_inject,xn);",
+        "hc_mix_inject_zero_copy_nt1",
+    )
+    out = _require_replace(
+        out,
+        "    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);",
+        "    conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);",
+        "ple_post_silu_elide_cont",
+    )
+    old_ple_shifted = "\n".join([
+        "        ggml_tensor * shifted = ggml_cont(ctx0,",
+        "                ggml_transpose(ctx0,",
+        "                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,",
+        "                                padded->nb[1], padded->nb[2],",
+        "                                ggml_row_size(padded->type, start))));",
+    ])
+    new_ple_shifted = "\n".join([
+        "        ggml_tensor * shifted =",
+        "                ggml_transpose(ctx0,",
+        "                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,",
+        "                                padded->nb[1], padded->nb[2],",
+        "                                ggml_row_size(padded->type, start)));",
+        "        if (n_seq_tokens > 1) {",
+        "            shifted = ggml_cont(ctx0, shifted);",
+        "        }",
+    ])
+    out = _require_replace(out, old_ple_shifted, new_ple_shifted, "ple_tap_strided_mul_elide_cont_nt1")
+    old_qsa_pool = "\n".join([
+        "        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);",
+        "        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);",
+    ])
+    new_qsa_pool = "\n".join([
+        "        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, n_new == 1 ? static_cast<size_t>(idx_dim) * sizeof(float) : rows->nb[2], i*rows->nb[1]);",
+        "        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : (n_new == 1 ? slice : ggml_cont(ctx0, slice));",
+    ])
+    return _require_replace(out, old_qsa_pool, new_qsa_pool, "qsa_pool_nnew1_elide_cont")
+
+
 def build_model_graph_compile_command(
     orig_command: list[str],
     model_graph_obj: Path,
@@ -2401,8 +2506,10 @@ def main() -> None:
     p1_providers = json.loads(p1_providers_json.read_text(encoding="utf-8"))
     post_trunk_out = out_dir / "qwen_api_qwen4exp.post-trunk.cpp"
     post_trunk_out.write_text(
-        transform_model_graph_qsa_and_decode_pairs(
-            transform_model_graph_ple_fusion(p1_post_trunk_src.read_text(encoding="utf-8"))
+        transform_model_graph_zero_copy_decode_views(
+            transform_model_graph_qsa_and_decode_pairs(
+                transform_model_graph_ple_fusion(p1_post_trunk_src.read_text(encoding="utf-8"))
+            )
         ),
         encoding="utf-8",
         newline="\n",
@@ -2486,7 +2593,9 @@ def main() -> None:
         )
     llama_graph_cpp_out = out_dir / "qwen_api_llama_graph.private.cpp"
     llama_graph_cpp_out.write_text(
-        transform_graph_single_split_decode_router(graph_src_bytes.decode("utf-8")),
+        transform_graph_inplace_recurrent_state_view(
+            transform_graph_single_split_decode_router(graph_src_bytes.decode("utf-8"))
+        ),
         encoding="utf-8",
         newline="\n",
     )

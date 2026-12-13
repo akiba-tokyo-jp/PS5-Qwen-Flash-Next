@@ -81,7 +81,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "c2_c6_wave64_router_qsa_pairs_primary_preadv"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "g1_g4_inplace_rs_and_zero_copy_views"', out_default)
         self.assertIn("std::uint32_t configured_prefill_tokens = 32u;", out_default)
         self.assertIn("ctx_params.n_batch = configured_prefill_tokens;", out_default)
         self.assertIn("ctx_params.n_ubatch = configured_prefill_tokens;", out_default)
@@ -2171,6 +2171,96 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
             r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_inplace_recurrent_state_view_and_zero_copy_decode_views(self) -> None:
+        synth_graph = NL.join([
+            "void rs_set() {",
+            "    if (s_copy) {",
+            "        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));",
+            "    }",
+            "}",
+            "bool rs_reuse() {",
+            "    bool res = true;",
+            "    res &= rs_z == mctx->get_rs_z();",
+            "    return res;",
+            "}",
+            "void hyb1_set() {",
+            "    if (inp_rs->s_copy) {",
+            "        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));",
+            "    }",
+            "}",
+            "bool hyb1_reuse() {",
+            "    bool res = true;",
+            "    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();",
+            "    return res;",
+            "}",
+            "void hyb2_set() {",
+            "    if (inp_rs->s_copy) {",
+            "        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));",
+            "    }",
+            "}",
+            "bool hyb2_reuse() {",
+            "    bool res = true;",
+            "    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();",
+            "    return res;",
+            "}",
+            "void hyb3_set() {",
+            "    if (inp_rs->s_copy) {",
+            "        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));",
+            "    }",
+            "}",
+            "bool hyb3_reuse() {",
+            "    bool res = true;",
+            "    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();",
+            "    return res;",
+            "}",
+            "void build_rs_inp() {",
+            '    ggml_set_name(inp->s_copy, "rs_s_copy");',
+            "}",
+            "ggml_tensor * build_rs_fn() {",
+            "    ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);",
+            "    return states;",
+            "}",
+        ])
+        out_graph = builder.transform_graph_inplace_recurrent_state_view(synth_graph)
+        self.assertEqual(out_graph.count("if (s_copy && s_copy->buffer) {"), 1)
+        self.assertEqual(out_graph.count("if (inp_rs->s_copy && inp_rs->s_copy->buffer) {"), 3)
+        self.assertEqual(out_graph.count("res &= (prev_hyb_rs_self == next_hyb_rs_self);"), 3)
+        self.assertIn('"rs_s_copy_self"', out_graph)
+        self.assertIn("ggml_tensor * direct_state = ggml_view_2d(", out_graph)
+        with self.assertRaises(ValueError):
+            builder.transform_graph_inplace_recurrent_state_view(
+                synth_graph.replace("if (inp_rs->s_copy) {", "if (missing_s_copy) {", 1)
+            )
+
+        synth_views = NL.join([
+            "void hc_mix() {",
+            "    ggml_tensor * lo=joined_result ? ggml_cont(ctx0,ggml_view_2d(ctx0,joined_result,w_down->ne[1],nt,joined_result->nb[1],0)) : build_lora_mm(w_down,xn);",
+            "        *inject=joined_result ? ggml_cont(ctx0,ggml_view_2d(ctx0,joined_result,hc,nt,joined_result->nb[1],w_down->ne[1]*sizeof(float))) : build_lora_mm(w_inject,xn);",
+            "}",
+            "void ple_fn() {",
+            "        ggml_tensor * shifted = ggml_cont(ctx0,",
+            "                ggml_transpose(ctx0,",
+            "                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,",
+            "                                padded->nb[1], padded->nb[2],",
+            "                                ggml_row_size(padded->type, start))));",
+            "    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);",
+            "}",
+            "void qsa_pool_fn() {",
+            "        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);",
+            "        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);",
+            "}",
+        ])
+        out_views = builder.transform_model_graph_zero_copy_decode_views(synth_views)
+        self.assertIn("nt == 1 ? ggml_view_2d(ctx0,joined_result,w_down->ne[1],1", out_views)
+        self.assertIn("nt == 1 ? ggml_view_2d(ctx0,joined_result,hc,1", out_views)
+        self.assertIn("conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);", out_views)
+        self.assertIn("if (n_seq_tokens > 1) {\n            shifted = ggml_cont(ctx0, shifted);\n        }", out_views)
+        self.assertIn("n_new == 1 ? slice : ggml_cont(ctx0, slice)", out_views)
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_zero_copy_decode_views(
+                synth_views.replace("ggml_cont(ctx0, conv_out)", "conv_out")
+            )
 
 
 if __name__ == "__main__":

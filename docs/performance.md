@@ -2,7 +2,7 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`c2_c6_wave64_router_qsa_pairs_primary_preadv`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`g1_g4_inplace_rs_and_zero_copy_views`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
@@ -13,7 +13,8 @@ maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
 `m2a_uma_stream_load_zero_submit_moe_sync` +
 `m2b2_zero_split_exact_gpu_router` +
 `p3_p4b_ssd_prefix_and_hot_moe_prewarm` +
-`c2_c6_wave64_router_qsa_pairs_primary_preadv`). Results come from bounded native validation and
+`c2_c6_wave64_router_qsa_pairs_primary_preadv` +
+`g1_g4_inplace_rs_and_zero_copy_views`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -194,8 +195,19 @@ and PLE fusion) extensions:
 | `c7c_true_canonical32_chain` (batch-aware `canonical_32` tiebreak) | 14 / 17 | 20.733 / 25.732 tok/s | 11,244.5 ms / 17.631 tok/s | 26.82 tok/s / 50,634.2 MB | 16.718 / 18.170 tok/s | 101,674.7 ms | Rejected (`0_baseline` `MT2` used `236`) |
 | `c1a_macro_batch256_ubatch32` (`n_batch=256, n_ubatch=32`, cold SSD) | 17 / 17 | 20.718 / 25.604 tok/s | 17,113.3 ms / 17.252 tok/s | 26.99 tok/s / 50,327.0 MB | 16.743 / 18.687 tok/s | 109,847.1 ms | Rejected (neutral, `-16.8 MB` Direct RAM) |
 | `c1b_unified_ubatch64` (`n_ubatch=64, canon_chunk=64`, cold SSD) | 0 / 17 | 20.142 / 24.815 tok/s | 19,150.9 ms / 17.890 tok/s | 30.29 tok/s / 46,517.8 MB | 16.014 / 17.535 tok/s | 104,675.4 ms | Rejected (early EOS & Cohort B/C regression) |
-| `c2_c6_wave64_router_qsa_pairs_primary_preadv` (repo build, cold SSD prefix) | **17 / 17** | **20.741 / 25.632 tok/s** | **17,108.6 ms / 17.217 tok/s** | **26.98 tok/s** / 50,305.5 MB | **16.670 / 18.603 tok/s** | **109,685.2 ms** | **Adopted (Cold-SSD-prefix `-3,340.5 ms`)** |
-| `c2_c6_wave64_router_qsa_pairs_primary_preadv` (repo build, warm 12-slot SSD) | **17 / 17** | **21.293 / 27.157 tok/s** | **5,130.8 ms / 17.503 tok/s** | **26.60 tok/s** / 51,221.0 MB | **16.960 / 18.285 tok/s** | **80,611.8 ms** | **Adopted (Stage C2-C6 default)** |
+| `c2_c6_wave64_router_qsa_pairs_primary_preadv` (repo build, cold SSD prefix) | **17 / 17** | **20.741 / 25.632 tok/s** | **17,108.6 ms / 17.217 tok/s** | **26.98 tok/s** / 50,305.5 MB | **16.670 / 18.603 tok/s** | **109,685.2 ms** | Adopted (Cold-SSD-prefix `-3,340.5 ms`) |
+| `c2_c6_wave64_router_qsa_pairs_primary_preadv` (repo build, 1st-seed warm SSD) | **17 / 17** | **21.293 / 27.157 tok/s** | **5,130.8 ms / 17.503 tok/s** | **26.60 tok/s** / 51,221.0 MB | **16.960 / 18.285 tok/s** | **80,611.8 ms** | Extended in G1+G4 |
+| `d8_zero_prefill_midlayer_flop_splits` (cold SSD prefix, on `C2-C6`) | 17 / 17 | 20.765 / 25.716 tok/s | 17,344.3 ms / 17.231 tok/s | 26.65 tok/s / 50,273.3 MB | 16.696 / 18.691 tok/s | 110,602.1 ms | Rejected (`+349.8 ms` `LP2`; `/40` split hides CPU record) |
+| `d9_spillfree_topk_and_wave64_q4_0_vec` (cold SSD prefix, on `C2-C6`) | 17 / 17 | 20.679 / 25.675 tok/s | 17,122.8 ms / 17.161 tok/s | 26.95 tok/s / 50,279.4 MB | 16.729 / 18.597 tok/s | 110,086.5 ms | Rejected (`59,952 B` SPIR-V overflows 32 KiB SQC I-cache) |
+| `g1_gdn_inplace_and_conv_tail` (`build_rs` in-place view, cold SSD prefix) | **17 / 17** | 21.326 / 26.572 tok/s | 17,035.7 ms / 17.476 tok/s | 27.03 tok/s / 50,305.5 MB | 17.041 / 19.110 tok/s | 108,891.7 ms | Extended in G1+G4 (`-235 MiB`/tok GDDR6 copies) |
+| `g2_qsa_kv_row_list_fa` (`fa_sparse_compact_subgroup`, cold SSD prefix) | 17 / 17 | 20.763 / 25.703 tok/s | 17,128.2 ms / 17.136 tok/s | 26.94 tok/s / 50,291.7 MB | 16.718 / 18.692 tok/s | 109,942.7 ms | Rejected (`fa_mask_opt` 64-tile skip optimal at `n_ctx=2048`) |
+| `g3_tiled_transpose_concat` (LDS tiled transpose, cold SSD prefix) | 17 / 17 | 20.649 / 25.620 tok/s | 17,117.3 ms / 17.116 tok/s | 26.96 tok/s / 50,290.2 MB | 16.646 / 18.595 tok/s | 110,219.0 ms | Rejected (4 MiB `GL2` absorbs 1.4 MiB; LDS/barrier cut occupancy) |
+| `g4_ple_hc_qsa_zero_copy_fusions` (cold SSD prefix, on `C2-C6`) | **17 / 17** | 20.931 / 26.001 tok/s | 17,094.5 ms / 17.290 tok/s | 26.95 tok/s / 50,297.9 MB | 16.832 / 18.870 tok/s | 109,443.3 ms | Extended in G1+G4 (`-444` decode `CONT` dispatches/tok) |
+| `g5_lightning_indexer_1d_lds` (1D flattened LDS, cold SSD prefix) | 17 / 17 | 20.742 / 25.697 tok/s | 17,110.2 ms / 17.056 tok/s | 26.92 tok/s / 50,288.6 MB | 16.710 / 18.706 tok/s | 109,943.7 ms | Rejected (NIR/ACO already constant-folds 2D `ds_read_b64`) |
+| `g6_wave64_gdn_kernel` (Wave64 GDN kernel, cold SSD prefix) | 17 / 17 | 20.724 / 25.667 tok/s | 17,144.2 ms / 17.142 tok/s | 27.01 tok/s / 50,268.7 MB | 16.724 / 18.614 tok/s | 110,074.2 ms | Rejected (neutral; GDN is 118 MiB state-bandwidth bound) |
+| `r10_neartie_logit_bias_and_commit_skip` (near-tie resident bias, cold SSD) | 17 / 17 | 20.674 / 25.611 tok/s | 17,129.7 ms / 17.242 tok/s | 26.93 tok/s / 50,270.2 MB | 16.680 / 18.625 tok/s | 109,989.9 ms | Excluded (`99.4–99.5%` hit rate leaves `<15` parity-safe swaps) |
+| `g1_g4_inplace_rs_and_zero_copy_views` (repo build, cold SSD prefix) | **17 / 17** | **21.537 / 26.845 tok/s** | **17,101.3 ms / 17.677 tok/s** | **26.98 tok/s** / 50,284.0 MB | **17.187 / 19.268 tok/s** | **108,722.1 ms** | **Adopted (Cold-SSD-prefix `-963.2 ms` vs C2-C6)** |
+| `g1_g4_inplace_rs_and_zero_copy_views` (repo build, steady-state 12-slot SSD) | **17 / 17** | **22.259–22.273 / 28.657 tok/s** | **3,663.6–3,671.1 ms / 17.950–18.036 tok/s** | **26.79–26.80 tok/s** / 50,665.0 MB | **17.125–17.154 / 18.948–18.958 tok/s** | **86,900.3–87,002.2 ms** | **Adopted (Stage G1+G4 default)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -576,6 +588,66 @@ macro-batching / unified 64-wide `n_ubatch` (`c1a_macro_batch256_ubatch32`,
 via unified `canon_chunk = 64` and lifting `LP2` to **30.29 tok/s**, but causing
 multi-turn premature EOS, `+2,067 ms` Cohort B prefill regression, and Cohort C
 decode slowdown).
+Building cumulatively on `c2_c6_wave64_router_qsa_pairs_primary_preadv` (matched
+cold-SSD-prefix control **109,685.2 ms**, `139 / 139` warm RADV shader hits,
+`876 / 1,344` reused follow-up tokens), a 10-candidate graph, shader, memory,
+and routing campaign (`G1`–`G6`, `D7`–`D9`, `R10`) was evaluated on live PS5
+hardware and two additive 0-ULP winners (`G1` + `G4`) were integrated as
+**`g1_g4_inplace_rs_and_zero_copy_views`** (default in
+`tools/build_openai_api_server.py`): (1) **`g1_gdn_inplace_and_conv_tail`**
+(refined to self-targeted `build_rs` in-place `ggml_view_2d` state aliasing in
+`transform_graph_inplace_recurrent_state_view`, **17 / 17**, **108,891.7 ms**,
+`-793.5 ms`, Cohort A mean / warm-exact **21.326 / 26.572 tok/s**) aliases slot 0
+directly via `ggml_view_2d` whenever `n_seqs == 1` and `s_copy_main_host == 0`
+while guarding unallocated `s_copy->buffer == nullptr` and `prev_rs_self ==
+next_rs_self` graph reuse across `llm_graph_input_rs` and all three
+`llm_graph_input_mem_hybrid*` classes (retaining `ggml_cont(ctx0, tail)` in
+`build_conv_state_at` so the sealed external shader frame contract never requests
+an unadmitted 3D strided `cpy_32` pipeline), eliminating **109 `ggml_get_rows`
+dispatches** and **~235 MiB of redundant GDDR6 recurrent/conv state copy traffic
+per token**; and (2) **`g4_ple_hc_qsa_zero_copy_fusions`**
+(`transform_model_graph_zero_copy_decode_views`, **17 / 17**, **109,443.3 ms**,
+`-242.0 ms` standalone; refined in cumulative integration so strided 4-tap PLE
+`mul` elision runs strictly on `n_seq_tokens == 1` while multi-token prefill
+retains `cpy_transpose_32`) eliminates **444 redundant `GGML_OP_CONT` (`CPY`) GPU
+dispatches per decode token** (`192` in `build_hc_mix`, `48` post-SiLU + `192`
+4-tap decode views in `build_ple`, and `12` in `build_qsa_sel`). Together,
+**`g1_g4_inplace_rs_and_zero_copy_views`** achieved additive gains with **17 / 17**
+exact greedy parity and **139 / 139** warm RADV shader hits (`0` misses),
+lowering cold-SSD-prefix suite total by **`-963.2 ms` (`-0.88%`)** to
+**108,722.1 ms**, lifting Cohort A mean / warm-exact decode to **21.537 /
+26.845 tok/s** (`R2` **32.445 tok/s**, `R4` **31.573 tok/s**), Cohort B mean
+decode to **17.677 tok/s** (`33,981.3 ms` cohort total), and Cohort C `LP3`/`LP4`
+recovery to **17.187 / 19.268 tok/s** (`LP2` **28,208.4 ms / 26.98 tok/s**); in
+steady-state 12-slot warm-SSD operation (`1,248 / 1,344` Cohort B follow-up
+tokens reused in **3,663.6–3,671.1 ms** once `MT5`'s 448-token canonical snapshot
+populates the 12th SSD slot, **86,900.3–87,002.2 ms** suite total), Cohort A mean
+/ warm-exact decode reached **22.259–22.273 / 28.657 tok/s**, `R2` reached
+**32.723 tok/s**, and 0-miss `R4_long_exact` reached **36.082–36.434 tok/s**
+(**`+6.65%`** over `34.162 tok/s`). Eight remaining candidates from the
+10-item campaign were verified and excluded: `g2_qsa_kv_row_list_fa`
+(**17 / 17**, **109,942.7 ms**, `+257.5 ms` — `fa_mask_opt` 64-token tile
+skipping already skips masked KV regions at `n_ctx = 2048` without sparse prefix
+compaction), `g3_tiled_transpose_concat` (**17 / 17**, **110,219.0 ms**,
+`+533.8 ms` — 4 MiB shared `GL2` already holds the 1.4 MiB `[32, 10240]` input
+whereas 4.2 KiB LDS + barrier cut CU occupancy), `g5_lightning_indexer_1d_lds`
+(**17 / 17**, **109,943.7 ms**, `+258.4 ms` — Mesa NIR/ACO already constant-folds
+2D LDS offsets into `ds_read_b64` immediates), `g6_wave64_gdn_kernel` (**17 / 17**,
+**110,074.2 ms**, neutral after subtracting 6 first-seen shader misses — GDN is
+118 MiB GDDR6 state-bandwidth bound), `d7` multi-range 2 MiB Direct-memory MoE
+slot expansion (physical audit proved `1,073.56 MiB` available Direct memory
+minus the `1,066.00 MiB` 6-slot RAM prefix cache leaves only **`7.56 MiB` / `<= 4`
+slots** above the mandatory 7,374-page OS Direct reserve floor vs `+393 MiB`
+required for 3,968 slots), `d8_zero_prefill_midlayer_flop_splits` (**17 / 17**,
+**110,602.1 ms**, `+916.8 ms` — `last_total_flops / 40` initial prefill submit
+overlaps Zen 2 CPU command recording with GPU execution),
+`d9_spillfree_topk_and_wave64_q4_0_vec` (**17 / 17**, **110,086.5 ms**,
+`+401.2 ms` — unrolled `topk_moe_f32.spv` bloated `18,364 -> 59,952 B`,
+overflowing RDNA2's 32 KiB SQC I-cache), and
+`r10_neartie_logit_bias_and_commit_skip` (**17 / 17**, **109,989.9 ms**,
+`+304.6 ms` — decode SLRU hit rate is already `99.42%–99.54%`, leaving `< 15`
+parity-safe miss swaps across all 17 requests while aggressive bias sacrifices
+output parity).
 
 ## New results
 
