@@ -60,7 +60,10 @@ Vulkan expert-cache banks (`native/app/direct_gpu_bundle_io.h`,
 rollback slots (`ctx_params.n_rs_seq = 0`, freeing +112 MiB Direct VRAM) while
 pre-casting immutable PLE conv1d tap weights to F32 and fusing 1-token adjacent
 `ple_key + ple_value` Q8_0 matvecs (`native/app/ple_precast_fusion.h`,
-`native/app/ple_precast_fusion.inc`), bypasses inactive route-capture
+`native/app/ple_precast_fusion.inc`), aliases self-targeted `build_rs` recurrent
+and conv state rows in-place via `ggml_view_2d` while eliding 444 redundant
+`GGML_OP_CONT` copies per decode token across `build_hc_mix`, `build_ple` and
+`build_qsa_sel`, bypasses inactive route-capture
 mutex locks in `completed_expert_routes.cpp`, and skips MoE miss-delivery
 scaffolding and 512-entry slot-map rescans on all-cache-hit layers while
 retaining startup and HTTP lifecycle stage reporting. Startup guards
@@ -117,7 +120,7 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`c2_c6_wave64_router_qsa_pairs_primary_preadv`) from retained native provenance receipts
+`g1_g4_inplace_rs_and_zero_copy_views`) from retained native provenance receipts
 without contacting a console (`PS5_operations: 0`). It compiles the server entry
 (`n_rs_seq = 0`, 12-slot `"QWPXSSD1"` NVMe SSD prefix store with `100 ms` idle
 persistence, `"QWMOER01"` hot-expert startup pre-warm, 18-shader PS5 compute

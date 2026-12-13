@@ -22,7 +22,7 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (physical 3-bank Direct-extent ceiling; retained across requests + persisted in `"QWMOER01"` `moe-residency.bin` and LBA-sorted `QD=8` zero-copy `preadv` pre-warmed at startup) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence) |
-| Steady-state serving path | `c2_c6_wave64_router_qsa_pairs_primary_preadv` (dual-exact 0-ULP Wave64 `ps5_topk_moe_exact.comp` fused router + 6-node `(n_kv + 1)` single-sentinel QSA selection mask + 5-pair / 144-projection-per-token zero-copy resident `Q8_0`/`Q4_0` decode joining + 18-shader PS5 `gfx1013` Wave64 norm/reduction suite `ps5_rms_norm.comp`/`ps5_l2_norm.comp`/`ps5_sum_rows.comp` + 69-FD 100% zero-copy `preadv` covering `part-000..065` and all 3 primary `Q2` hot-expert probe files with selective `<= 8`-lane worker wakeup and contiguous-LBA striping, built on `p3_p4b_ssd_prefix_and_hot_moe_prewarm` and `m2b2_zero_split_exact_gpu_router`: 12-slot `"QWPXSSD1"` NVMe SSD tiered/persistent prefix store with `100 ms` idle persistence, `"QWMOER01"` hot-expert SLRU residency save & sequential-LBA startup pre-warm + single-upload `SchedulerSlotMaps::prime_from_sources()`, 1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` non-graphics compute CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec`, and idle-GPU AVX2 `VMOVNTDQA` zero-submit UMA MoE synchronization with serialized FLOPs-cap reset) |
+| Steady-state serving path | `g1_g4_inplace_rs_and_zero_copy_views` (self-targeted in-place `ggml_view_2d` `build_rs` Gated DeltaNet recurrent/conv state aliasing saving ~235 MiB/token GDDR6 copies and 109 `get_rows` dispatches + elision of 444 `GGML_OP_CONT` copies per decode token across `build_hc_mix`, `build_ple` and `build_qsa_sel`, built on `c2_c6_wave64_router_qsa_pairs_primary_preadv`, `p3_p4b_ssd_prefix_and_hot_moe_prewarm` and `m2b2_zero_split_exact_gpu_router`: dual-exact 0-ULP Wave64 `ps5_topk_moe_exact.comp` fused router + 6-node `(n_kv + 1)` single-sentinel QSA selection mask + 5-pair / 144-projection-per-token zero-copy resident `Q8_0`/`Q4_0` decode joining + 18-shader PS5 `gfx1013` Wave64 norm/reduction suite `ps5_rms_norm.comp`/`ps5_l2_norm.comp`/`ps5_sum_rows.comp` + 69-FD 100% zero-copy `preadv` covering `part-000..065` and all 3 primary `Q2` hot-expert probe files with selective `<= 8`-lane worker wakeup and contiguous-LBA striping, 12-slot `"QWPXSSD1"` NVMe SSD tiered/persistent prefix store with `100 ms` idle persistence, `"QWMOER01"` hot-expert SLRU residency save & sequential-LBA startup pre-warm + single-upload `SchedulerSlotMaps::prime_from_sources()`, 1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` non-graphics compute CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec`, and idle-GPU AVX2 `VMOVNTDQA` zero-submit UMA MoE synchronization with serialized FLOPs-cap reset) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `d03eaf7e…`, selected `cumulative-compute-gl2-cache` |
@@ -76,17 +76,24 @@ resident `Q8_0`/`Q4_0` decode projection joining (`C4B`), Wave64
 `rms_norm`/`l2_norm`/`sum_rows` compute shaders (`C5`, 18 total PS5 shaders),
 and 69-FD 100% zero-copy `preadv` across primary hot-expert probes with
 selective worker wakeup and contiguous-LBA striping (`C6`, merged as
-`c2_c6_wave64_router_qsa_pairs_primary_preadv`)
+`c2_c6_wave64_router_qsa_pairs_primary_preadv`), plus in-place self-targeted
+`build_rs` Gated DeltaNet recurrent/conv state `ggml_view_2d` aliasing (`G1`,
+saving ~235 MiB/token GDDR6 state copies and 109 `get_rows` dispatches) and
+decode zero-copy `GGML_OP_CONT` elision across `build_hc_mix`, `build_ple`, and
+`build_qsa_sel` (`G4`, saving 444 `CPY` dispatches/token, merged as
+`g1_g4_inplace_rs_and_zero_copy_views`)
 were adopted after demonstrating post-restart cold-RAM exact-prefix recovery in
-**84.1-86.2 ms vs 9,915.9-10,209.9 ms (~115-121x faster)**, cold-SSD-prefix
-`R0_cold` prefill reduction (**4,073.6 -> 3,121.8 ms**, **-23.37%**, startup
+**84.6-88.2 ms vs 9,915.9-10,209.9 ms (~115-120x faster)**, cold-SSD-prefix
+`R0_cold` prefill reduction (**4,073.6 -> 3,122.1-3,124.8 ms**, **-23.3%**, startup
 pre-warm **3,491 / 3,712 slots = 5.11 GiB in 1.71 s at ~3.07 GB/s** with
-`fallback_bundles = 0`), 761-token `LP2` prefill acceleration (**28,202.2 ms /
-26.98 tok/s**), and ~99-103% exact-prefix decode throughput gains over
-`2_prefix_reuse` (Direct-RAM exact-prefix **30.443-30.958 / 30.218 tok/s**,
-0-miss warm **34.162 tok/s**, single-turn mean **20.741 tok/s**, warm/exact mean
-**25.632 tok/s**, multi-turn mean **17.217-17.503 tok/s**, suite total
-**109,685.2 ms** cold SSD prefix / **80,611.8 ms** warm 12-slot SSD prefix)
+`fallback_bundles = 0`), 761-token `LP2` prefill acceleration (**28,208.4 ms /
+26.98 tok/s**), and ~108-140% exact-prefix decode throughput gains over
+`2_prefix_reuse` (Direct-RAM exact-prefix **32.445-32.723 / 31.573 tok/s**,
+0-miss warm **36.082-36.434 tok/s**, single-turn mean **21.537-22.273 tok/s**,
+warm/exact mean **26.845-28.657 tok/s**, multi-turn mean **17.677-18.036 tok/s**
+with **3,663.6-3,671.1 ms** steady-state 12-slot SSD follow-up prefill, suite
+total **108,722.1 ms** cold SSD prefix / **86,900.3 ms** steady-state 12-slot
+warm SSD prefix)
 with **17/17** exact greedy token parity and clean in-place restart stability.
 Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
 freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
@@ -121,7 +128,18 @@ advancement beyond `pos = 224` (`c7a`, `c7b`, `c7c` — 1-ULP GDN drift vs
 `0_baseline`'s `MT2 = 236` / `MT5 = canonical_32` split), and `n_batch = 256`
 macro-batching / unified `n_ubatch = 64` prefill (`c1a_macro_batch256_ubatch32`
 neutral `-16.8 MB` Direct RAM; `c1b_unified_ubatch64` multi-turn early EOS and
-Cohort B/C regressions)
+Cohort B/C regressions), QSA sparse FlashAttention KV row compaction at
+`n_ctx = 2048` (`g2_qsa_kv_row_list_fa`), LDS-tiled `[32, 10240]` transpose
+concat (`g3_tiled_transpose_concat`), 1D-flattened Lightning Indexer LDS
+indexing (`g5_lightning_indexer_1d_lds`), Wave64 Gated DeltaNet state update
+(`g6_wave64_gdn_kernel`, 118 MiB state-bandwidth bound), multi-range 2 MiB
+Direct-memory MoE expansion (`d7`, only `7.56 MiB` / `<= 4` slots remaining
+above the 7,374-page OS Direct reserve floor after the 6-slot RAM prefix cache),
+elision of initial `/40` prefill mid-layer FLOP splits
+(`d8_zero_prefill_midlayer_flop_splits`), unrolled `59.9 KiB` `topk_moe` SPIR-V
+exceeding RDNA2's 32 KiB SQC I-cache (`d9_spillfree_topk_and_wave64_q4_0_vec`),
+and near-tie resident logit bias (`r10_neartie_logit_bias_and_commit_skip`,
+`< 15` parity-safe swaps at `99.4-99.5%` SLRU hit rate)
 were benchmarked on live HTTP workloads and
 excluded because none added consistent net speedup with 17/17 exact greedy
 parity and uncompromised multi-turn generation quality. See
