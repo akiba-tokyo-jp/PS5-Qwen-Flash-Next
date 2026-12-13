@@ -2,7 +2,7 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`p3_p4b_ssd_prefix_and_hot_moe_prewarm`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`c2_c6_wave64_router_qsa_pairs_primary_preadv`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
@@ -12,7 +12,8 @@ maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
 `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` +
 `m2a_uma_stream_load_zero_submit_moe_sync` +
 `m2b2_zero_split_exact_gpu_router` +
-`p3_p4b_ssd_prefix_and_hot_moe_prewarm`). Results come from bounded native validation and
+`p3_p4b_ssd_prefix_and_hot_moe_prewarm` +
+`c2_c6_wave64_router_qsa_pairs_primary_preadv`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -180,7 +181,20 @@ and PLE fusion) extensions:
 | `p4a_slots3968` (3,968-slot monolithic MoE bank expansion) | — | — | — | — | — | `backend_abort` | Rejected (`3,712` = physical Direct extent ceiling) |
 | `p4b_slots3712_hot_prewarm` (sequential-LBA `QD=8` startup pre-warm) | **17 / 17** | 19.632 / 23.959 tok/s | 17,518.3 ms / 16.484 tok/s | 26.27 tok/s / 50,316.3 MB | 16.078 / 17.855 tok/s | 112,860.9 ms | Extended in P3+P4B (`R0_cold` prefill `-22.82%`) |
 | `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (cold SSD prefix, `ssd_enabled=false`) | **17 / 17** | 19.623 / 24.027 tok/s | 17,570.4 ms / 16.556 tok/s | 26.28 tok/s / 50,234.9 MB | 16.133 / 17.848 tok/s | 113,025.8 ms | Adopted (Cold-SSD-prefix baseline) |
-| `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (default warm canonical SSD prefix) | **17 / 17** | **19.642 / 24.090 tok/s** | **14,177.9 ms** / 16.356 tok/s | **26.32 tok/s** / 50,190.3 MB | **16.145 / 17.838 tok/s** | **108,577.6 ms** | **Adopted (Stage P3+P4B)** |
+| `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (default warm canonical SSD prefix) | **17 / 17** | 19.642 / 24.090 tok/s | 14,177.9 ms / 16.356 tok/s | 26.32 tok/s / 50,190.3 MB | 16.145 / 17.838 tok/s | 108,577.6 ms | Extended in C2-C6 |
+| `c2b_dual_exact_fused_topk_moe` (cold SSD prefix) | **17 / 17** | 20.136 / 24.879 tok/s | 17,561.7 ms / 16.827 tok/s | 26.31 tok/s / 50,234.9 MB | 16.394 / 18.210 tok/s | 112,394.3 ms | Extended in C3 (0-ULP fused router) |
+| `c3_qsa_single_sentinel_mask` (cold SSD prefix, on `C2B`) | **17 / 17** | 20.522 / 25.392 tok/s | 17,507.1 ms / 17.038 tok/s | 26.32 tok/s / 50,234.9 MB | 16.565 / 18.458 tok/s | 111,925.4 ms | Extended in C4B (`-144` QSA nodes/step) |
+| `c4_resident_pair_joining` (all `n_tokens >= 1`, cold SSD prefix) | 0 / 17 | 20.584 / 25.431 tok/s | 17,501.4 ms / 17.052 tok/s | 26.34 tok/s / 50,198.4 MB | 16.592 / 18.471 tok/s | 111,769.1 ms | Refined in C4B (`shexp` `split_k` drift at `n=32`) |
+| `c4b_exact_decode_pair_joining` (`n_tokens == 1`, cold SSD prefix, on `C2B+C3`) | **17 / 17** | 20.601 / 25.407 tok/s | 17,510.2 ms / 17.046 tok/s | 26.32 tok/s / 50,234.9 MB | 16.611 / 18.497 tok/s | 111,817.8 ms | Extended in C5 (144 joined pairs/tok) |
+| `c5_ps5_wave64_norm_shaders` (cold SSD prefix, on `C2B+C3+C4B`) | **17 / 17** | 20.662 / 25.569 tok/s | 17,485.8 ms / 17.065 tok/s | 26.33 tok/s / 50,234.9 MB | 16.680 / 18.610 tok/s | 111,590.7 ms | Extended in C6 (18 Wave64 shaders) |
+| `c6_direct_io_primary_and_wakeup` (cold SSD prefix, on `C2B..C5`) | **17 / 17** | 20.725 / 25.595 tok/s | 17,083.6 ms / 17.278 tok/s | 26.99 tok/s / 50,234.9 MB | 16.742 / 18.589 tok/s | 109,759.9 ms | Adopted as C2-C6 (`fallback_bundles=0`) |
+| `c7a_multiturn_session_checkpoints` (cross-session `turn_end` reuse) | 16 / 17 | 20.719 / 25.580 tok/s | 10,084.2 ms / 17.412 tok/s | 26.96 tok/s / 50,318.2 MB | 16.701 / 18.562 tok/s | 102,709.4 ms | Rejected (`MT5` 1-tok vs 32-tok FP drift) |
+| `c7b_exact_multisession_prefill_checkpoints` (cross-session `352` snap) | 16 / 17 | 20.768 / 25.689 tok/s | 12,188.4 ms / 17.365 tok/s | 26.97 tok/s / 50,318.2 MB | 16.729 / 18.604 tok/s | 104,866.5 ms | Rejected (`MT2=236` non-canonical-32 chain) |
+| `c7c_true_canonical32_chain` (batch-aware `canonical_32` tiebreak) | 14 / 17 | 20.733 / 25.732 tok/s | 11,244.5 ms / 17.631 tok/s | 26.82 tok/s / 50,634.2 MB | 16.718 / 18.170 tok/s | 101,674.7 ms | Rejected (`0_baseline` `MT2` used `236`) |
+| `c1a_macro_batch256_ubatch32` (`n_batch=256, n_ubatch=32`, cold SSD) | 17 / 17 | 20.718 / 25.604 tok/s | 17,113.3 ms / 17.252 tok/s | 26.99 tok/s / 50,327.0 MB | 16.743 / 18.687 tok/s | 109,847.1 ms | Rejected (neutral, `-16.8 MB` Direct RAM) |
+| `c1b_unified_ubatch64` (`n_ubatch=64, canon_chunk=64`, cold SSD) | 0 / 17 | 20.142 / 24.815 tok/s | 19,150.9 ms / 17.890 tok/s | 30.29 tok/s / 46,517.8 MB | 16.014 / 17.535 tok/s | 104,675.4 ms | Rejected (early EOS & Cohort B/C regression) |
+| `c2_c6_wave64_router_qsa_pairs_primary_preadv` (repo build, cold SSD prefix) | **17 / 17** | **20.741 / 25.632 tok/s** | **17,108.6 ms / 17.217 tok/s** | **26.98 tok/s** / 50,305.5 MB | **16.670 / 18.603 tok/s** | **109,685.2 ms** | **Adopted (Cold-SSD-prefix `-3,340.5 ms`)** |
+| `c2_c6_wave64_router_qsa_pairs_primary_preadv` (repo build, warm 12-slot SSD) | **17 / 17** | **21.293 / 27.157 tok/s** | **5,130.8 ms / 17.503 tok/s** | **26.60 tok/s** / 51,221.0 MB | **16.960 / 18.285 tok/s** | **80,611.8 ms** | **Adopted (Stage C2-C6 default)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -499,6 +513,68 @@ multi-turn Cohort B reuse from **876 to 972 / 1,344** tokens (**17,598.7 ->
 (cold SSD prefix; **112,860.9 ms** standalone `p4b`) and **108,577.6 ms**
 (default warm canonical SSD prefix, **-5,431.7 ms** vs `m2b2`, **-74,591.4 ms /
 -40.72%** vs `0_baseline`).
+Building cumulatively on `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (using the
+strict cold-SSD-prefix control `113,025.8 ms`, `0` shader misses, `876 / 1,344`
+reused follow-up tokens), seven lossless compute, graph, and I/O candidates
+(`C1`–`C7`) were evaluated on live PS5 silicon and five 0-ULP winners were
+integrated as **`c2_c6_wave64_router_qsa_pairs_primary_preadv`** (default in
+`tools/build_openai_api_server.py`): (1) **`c2b_dual_exact_fused_topk_moe`**
+(`native/app/ps5_topk_moe_exact.comp`, **17 / 17**, **112,394.3 ms**, `-631.5 ms`)
+resolved the earlier `m2b` 1-ULP `topk_moe` drift by observing that prefill
+already ran upstream `topk_moe.comp` (`clamp_max == +INF = 0x7F800000u`) while
+unlatched decode ran unfused `soft_max_f32 + argsort_f32 + sum_rows_f32 +
+div_f32`; tagging unlatched decode `ggml_clamp` with `FLT_MAX` (`0x7F7FFFFFu`)
+and branching via `floatBitsToUint(clamp_max) != 0x7F800000u` executes exact
+upstream warp softmax on prefill and 0-ULP tree-shuffle softmax + tree-shuffle
+`sum_rows` + single `OpFDiv` on decode, eliminating 192 dispatches/token and 6
+RADV pipelines (`157 -> 151`); (2) **`c3_qsa_single_sentinel_mask`** (**17 / 17**,
+**111,925.4 ms**, `-1,100.4 ms` cumulative) simplified QSA selection masking
+across all 12 full-attention layers from an 18-node `cumsum`/`dump`/`cast`
+dead-slot scatter chain allocating `(n_kv + n_sel)` rows down to a 6-node
+single-sentinel `(n_kv + 1)` `ggml_set_rows` scatter (`-144` graph nodes/step,
+`-12` pipelines -> `139 / 139` warm RADV cache hits); (3)
+**`c4b_exact_decode_pair_joining`** (**17 / 17**, **111,817.8 ms**, `-1,207.9 ms`
+cumulative, `R2`/`R4` **30.176 / 30.182 tok/s**) joined all 5 byte-adjacent
+same-input resident `Q8_0`/`Q4_0` projection pairs at `n_tokens == 1` (`36x
+wqkv+wqkv_gate`, `36x ssm_alpha+ssm_beta`, `12x index_q_proj+index_k_proj`,
+`12x wq+wv`, `48x ffn_gate_shexp+ffn_up_shexp` -> single `ggml_swiglu`, `0`
+extra VRAM bytes, eliminating 144 matvec dispatches/token on top of 12
+`ple_key+ple_value` joins; joining `shexp` at `n_tokens == 32` in `c4` altered
+`ggml_vk_guess_split_k` from `7 -> 3` across PS5's 36 CUs and drifted to `0/17`,
+so joining is gated strictly on `n_tokens == 1`); (4)
+**`c5_ps5_wave64_norm_shaders`** (`native/app/ps5_rms_norm.comp`,
+`native/app/ps5_l2_norm.comp`, `native/app/ps5_sum_rows.comp`, **17 / 17**,
+**111,590.7 ms**, `-1,435.0 ms` cumulative, `R2` **30.732 tok/s**) expanded the
+PS5 Wave64 shader provider from 13 to 18 validated shaders, reducing
+`ncols <= 128` norm barriers from `11 -> 2`, specializing `ncols == 2560` RMSNorm
+from upstream's 8-block (`4,096`-col) two-pass loop (`11` barriers, `72,244`-byte
+SPIR-V exceeding RDNA2's 32 KiB SQC I-cache) to an exact 5-block VGPR-reusing
+kernel (`4` barriers, `24,416`-byte SPIR-V), and eliminating all LDS/barriers in
+Wave64 `sum_rows_f32`; and (5) **`c6_direct_io_primary_and_wakeup`**
+(`native/app/direct_gpu_bundle_io.inc`, **17 / 17**, **109,759.9 ms** trial /
+**109,685.2 ms** clean repo build, **`-3,340.5 ms`** vs `p3_p4b` cold SSD prefix)
+captured fds `66..68` for all 3 primary `Q2` hot-expert probe files (`bidx`
+`0..335`, `512..595`, `1024..2047` covering layers `45..47`, `captured_fds = 69`,
+`fallback_bundles = 0` across 95,050+ runtime bundles and `3,491 / 3,712`
+startup pre-warm slots = **5.11 GiB in `1,707.7 ms` at `~3.07 GB/s`**) and
+replaced 8-worker `notify_all` wakeups with main-thread stripe 0 execution +
+selective `min(count - 1, 7)` per-worker CV wakeups + contiguous-LBA stripe
+partitioning, cutting 761-token `LP2` prefill by **`-752.4 ms`** (`28,954.6 ->
+28,202.2 ms` / **26.98 tok/s**) and lifting Direct-RAM exact decode `R2`/`R4` to
+**30.443–30.958 / 30.218 tok/s** (**34.162 tok/s** when all routed experts are
+resident; **80,611.8 ms** full 17-request suite with all 12 `"QWPXSSD1"` SSD
+prefix slots warm). Two remaining families were isolated and excluded under the
+strict `17/17` parity gate: cross-session multi-turn checkpoint reuse past
+`pos = 224` (`c7a` `16/17` at `102,709.4 ms`; `c7b` `16/17` at `104,866.5 ms`;
+`c7c` `14/17` at `101,674.7 ms`, because `0_baseline` evaluated `MT2` from
+`reuse = 236` while evaluating `MT5` from `reuse = 0` canonical-32 chunks,
+making `pos = 224` the exact mathematical 0-ULP ceiling), and prefill
+macro-batching / unified 64-wide `n_ubatch` (`c1a_macro_batch256_ubatch32`,
+**17 / 17**, **109,847.1 ms** neutral with `-16.8 MB` Direct RAM headroom;
+`c1b_unified_ubatch64`, `0 / 17`, **104,675.4 ms**, eliminating `R1 -> R3` bleed
+via unified `canon_chunk = 64` and lifting `LP2` to **30.29 tok/s**, but causing
+multi-turn premature EOS, `+2,067 ms` Cohort B prefill regression, and Cohort C
+decode slowdown).
 
 ## New results
 

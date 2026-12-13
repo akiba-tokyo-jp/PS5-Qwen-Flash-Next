@@ -42,8 +42,9 @@ persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence
 reuses exact, shared-prefix and multi-turn sequence state even across process
 restarts. At startup (when `moe-residency.bin` `"QWMOER01"` exists and
 `expert_cache_prewarm_enabled` is active), the server pre-warms hot SLRU MoE
-experts via LBA-sorted sequential `QD=8` zero-copy `preadv` + primary-bundle UMA
-scatter and primes all 48 trunk `slot_map`s in one transfer via
+experts across both `part-000..065` and the 3 primary `Q2` hot-expert probe
+files (69 captured descriptors total, `fallback_bundles = 0`) via LBA-sorted
+parallel zero-copy `preadv` and primes all 48 trunk `slot_map`s in one transfer via
 `SchedulerSlotMaps::prime_from_sources()`.
 Steady-state token generation omits the validation-only per-token stage observer
 (journal `write`/`fsync` and boundary-memory probes), coalesces `DriverLifecycle`
@@ -116,16 +117,22 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`p3_p4b_ssd_prefix_and_hot_moe_prewarm`) from retained native provenance receipts
+`c2_c6_wave64_router_qsa_pairs_primary_preadv`) from retained native provenance receipts
 without contacting a console (`PS5_operations: 0`). It compiles the server entry
 (`n_rs_seq = 0`, 12-slot `"QWPXSSD1"` NVMe SSD prefix store with `100 ms` idle
-persistence, `"QWMOER01"` hot-expert startup pre-warm), recompiles
+persistence, `"QWMOER01"` hot-expert startup pre-warm, 18-shader PS5 compute
+telemetry), recompiles
 `native/app/completed_expert_routes.cpp` (lock-free inactive bypass), the MoE
 cache fast-path (`SchedulerSlotMaps::try_skip_unchanged` +
-`prime_from_sources()`, QD=8 zero-copy `preadv` GPU Direct bank scatter DMA, and
-idle-GPU `VMOVNTDQA` UMA sync), and the P1 model graph (persistent F32 PLE
-conv1d tap cache, 1-token `ple_key + ple_value` matvec fusion, and 0-ULP
-`ggml_view_2d` single-split GPU decode router), verifies defined external symbol
+`prime_from_sources()`, 69-FD zero-copy `preadv` GPU Direct bank scatter DMA with
+selective `<= 8`-lane wakeup & contiguous-LBA striping, and
+idle-GPU `VMOVNTDQA` UMA sync), 18 SPIR-V-validated PS5 `gfx1013` Wave64 compute
+shaders (`mul_mm` active-column cull, `ps5_q8_0_vec.comp`,
+`ps5_topk_moe_exact.comp`, `ps5_rms_norm.comp`, `ps5_l2_norm.comp`,
+`ps5_sum_rows.comp`), and the P1 model/llama graphs (persistent F32 PLE
+conv1d tap cache, 6-node `(n_kv + 1)` single-sentinel QSA mask, 156-per-token
+adjacent resident `Q8_0`/`Q4_0` decode projection joins, and 0-ULP `FLT_MAX`-tagged
+fused `topk_moe_f32` decode router), verifies defined external symbol
 parity and 673 lossless driver tables,
 and emits a build receipt outside the repository. Both builders require the
 selected Windows toolchain, SDK and pinned upstream source; see

@@ -81,11 +81,16 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "p3_p4b_ssd_prefix_and_hot_moe_prewarm"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "c2_c6_wave64_router_qsa_pairs_primary_preadv"', out_default)
         self.assertIn("std::uint32_t configured_prefill_tokens = 32u;", out_default)
         self.assertIn("ctx_params.n_batch = configured_prefill_tokens;", out_default)
         self.assertIn("ctx_params.n_ubatch = configured_prefill_tokens;", out_default)
         self.assertIn("PrefixCacheHelper::set_engine_prefill_tokens(*engine, configured_prefill_tokens);", out_default)
+        self.assertIn('"topk_moe_f32"', out_default)
+        self.assertIn('"rms_norm_f32"', out_default)
+        self.assertIn('"rms_norm_mul_add_f32"', out_default)
+        self.assertIn('"l2_norm_f32"', out_default)
+        self.assertIn('"sum_rows_f32"', out_default)
         self.assertIn('"moe_prewarm"', out_default)
         self.assertIn('"ssd_enabled"', out_default)
         self.assertIn("on_server_idle", out_default)
@@ -322,6 +327,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         ])
         out_dio = builder.transform_cache_direct_bundle_io(synthetic_bundle_cache)
         self.assertIn('#include "direct_gpu_bundle_io.inc"', out_dio)
+        self.assertIn("qwen_resolve_bundle_fd_and_offset(bidx, &pfd, &foff)", out_dio)
         self.assertIn("g_direct_bundle_pool.execute_batch", out_dio)
         with self.assertRaises(ValueError):
             builder.transform_cache_direct_bundle_io(synthetic_bundle_cache.replace("Group{", "Broken{"))
@@ -1011,8 +1017,27 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "    if (!g_direct_bundle_pool.execute_batch(jobs, 8, shared_win)) return 12;",
                     "    qwen_direct_bundle_io_stats(&st);",
                     "    if (st.worker_parallel_bundles != 8u || st.batches != 3u) return 13;",
-                    "    // 4. Closing the persistent FD clears captured_fds.",
+                    "    // 4. Primary Q2 probe descriptor capture (slots 66..68) and bidx resolution contracts.",
+                    "    const int fd_p0 = __wrap_open(\"/app0/qwen-Q2-bundle-probe-e51afcf0c180afeb0f38c44c19adfc0c.bin\", 0);",
+                    "    const int fd_p1 = __wrap_open(\"/app0/qwen-Q2-bundle-probe-62617875aad303f053170624d1b54e3b.bin\", 0);",
+                    "    const int fd_p2 = __wrap_open(\"/app0/qwen-Q2-bundle-probe-6f33936aafe0aba2f2b8298c05e7f705.bin\", 0);",
+                    "    qwen_direct_bundle_io_stats(&st);",
+                    "    if (st.captured_fds != 4u) return 14;",
+                    "    int rfd = -1; std::uint64_t roff = 999;",
+                    "    if (!qwen_resolve_bundle_fd_and_offset(4098, &rfd, &roff) || rfd != fd0_a || roff != 2ULL * 1540096ULL) return 15;",
+                    "    if (!qwen_resolve_bundle_fd_and_offset(335, &rfd, &roff) || rfd != fd_p0 || roff != 335ULL * 1540096ULL) return 16;",
+                    "    if (!qwen_resolve_bundle_fd_and_offset(520, &rfd, &roff) || rfd != fd_p1 || roff != 8ULL * 1540096ULL) return 17;",
+                    "    if (!qwen_resolve_bundle_fd_and_offset(2047, &rfd, &roff) || rfd != fd_p2 || roff != 1023ULL * 1540096ULL) return 18;",
+                    "    if (qwen_resolve_bundle_fd_and_offset(-1, &rfd, &roff)) return 19;",
+                    "    if (qwen_resolve_bundle_fd_and_offset(336, &rfd, &roff)) return 20;",
+                    "    if (qwen_resolve_bundle_fd_and_offset(596, &rfd, &roff)) return 21;",
+                    "    if (qwen_resolve_bundle_fd_and_offset(2048, &rfd, &roff)) return 22;",
+                    "    if (qwen_resolve_bundle_fd_and_offset(4096 + 66 * 348, &rfd, &roff)) return 23;",
+                    "    // 5. Closing persistent FDs clears captured_fds.",
                     "    __wrap_close(fd0_a);",
+                    "    __wrap_close(fd_p0);",
+                    "    __wrap_close(fd_p1);",
+                    "    __wrap_close(fd_p2);",
                     "    qwen_direct_bundle_io_stats(&st);",
                     "    if (st.captured_fds != 0u) return 11;",
                     "    return 0;",
@@ -1166,11 +1191,23 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
 
     def test_ps5_compute_shader_cull_transform_and_provider_contracts(self) -> None:
         specs = builder.make_ps5_compute_shader_specs()
-        self.assertEqual(len(specs), 13)
+        self.assertEqual(len(specs), 18)
         names = [row[0] for row in specs]
         self.assertEqual(names[2], "matmul_id_quant_f32_f16acc")
         self.assertEqual(names[10], "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem")
-        self.assertTrue((ROOT / "native/app/ps5_q8_0_vec.comp").is_file())
+        self.assertEqual(names[13], "topk_moe_f32")
+        self.assertEqual(names[14], "rms_norm_f32")
+        self.assertEqual(names[15], "rms_norm_mul_add_f32")
+        self.assertEqual(names[16], "l2_norm_f32")
+        self.assertEqual(names[17], "sum_rows_f32")
+        for comp_name in (
+            "ps5_q8_0_vec.comp",
+            "ps5_topk_moe_exact.comp",
+            "ps5_rms_norm.comp",
+            "ps5_l2_norm.comp",
+            "ps5_sum_rows.comp",
+        ):
+            self.assertTrue((ROOT / "native/app" / comp_name).is_file(), comp_name)
 
         synthetic_mm = NL.join([
             "#ifdef COOPMAT",
@@ -1396,14 +1433,19 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             "        selection_probs=ggml_map_custom1(ctx0,selection_probs,qwen_app_route_rank,1,reinterpret_cast<void*>(std::uintptr_t(il)));",
             '        cb(selection_probs,"qwen_cache_rank",il);',
             "    }",
+            "        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);",
             "}",
         ])
         out_graph = builder.transform_graph_single_split_decode_router(synth_graph)
+        self.assertIn("bool qwen_unlatched_decode_exact_router = false;", out_graph)
         self.assertIn("if (qwen_app_route_event_is_latched()) {", out_graph)
-        self.assertIn("ggml_view_2d(ctx0, selection_probs, selection_probs->ne[0], selection_probs->ne[1], selection_probs->nb[1], 0)", out_graph)
+        self.assertIn("qwen_unlatched_decode_exact_router = true;", out_graph)
+        self.assertIn("qwen_unlatched_decode_exact_router ? 3.402823466e+38f : INFINITY", out_graph)
         self.assertIn("qwen_m2b_note_fused_router_layer();", out_graph)
         with self.assertRaises(ValueError):
             builder.transform_graph_single_split_decode_router(synth_graph.replace("qwen_cache_rank", "missing_rank"))
+        with self.assertRaises(ValueError):
+            builder.transform_graph_single_split_decode_router(synth_graph.replace("INFINITY", "1.0f"))
 
         vk_cc = builder.build_vk_buffers_compile_command(
             [
@@ -1937,6 +1979,198 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             self.assertEqual(r_cc2.returncode, 0, r_cc2.stderr)
             r_run2 = subprocess.run([str(ssd_probe_exe), str(ssd_dir)], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r_run2.returncode, 0, f"rc={r_run2.returncode} stderr={r_run2.stderr}")
+
+    def test_qsa_single_sentinel_and_decode_pair_joining_contracts(self) -> None:
+        synth_pt = NL.join([
+            "#include <cinttypes>",
+            "void build_qkvz() {",
+            "    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);",
+            "    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);",
+            '    cb(qkv_mixed, "linear_attn_qkv_mixed", il);',
+            "",
+            "    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);",
+            "}",
+            "void build_linear() {",
+            "    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);",
+            "    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);",
+            '    cb(beta, "beta", il);',
+            "",
+            "    beta = ggml_sigmoid(ctx0, beta);",
+            '    cb(beta, "beta_sigmoid", il);',
+            "",
+            "    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);",
+            "}",
+            "void build_qsa() {",
+            "    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);",
+            "    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);",
+            "    const int64_t n_kv = inp_kpool->n_kv;",
+            "",
+            "    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);",
+            "    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);",
+            "    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);",
+            "    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);",
+            "",
+            "    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);",
+            "    zeros = ggml_fill(ctx0, zeros, 0.0f);",
+            "    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);",
+            "    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);",
+            "",
+            "    // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and",
+            "    // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write",
+            "    // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)",
+            "    // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf",
+            "    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]",
+            "    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);",
+            "    live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);",
+            "    // a tail cell is live unless it is the n_kv sentinel",
+            "    ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);",
+            "    live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);",
+            "    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]",
+            "",
+            "    // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source",
+            "    ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));",
+            "    ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);",
+            "    idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);",
+            "    sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);",
+            "",
+            "    ggml_tensor * sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));",
+            "}",
+            "void build_attn() {",
+            "    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]",
+            "    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);",
+            "}",
+            "void build_ffn_layer() {",
+            "        ggml_tensor * ffn_shexp =",
+            "            build_ffn(cur,",
+            "                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,",
+            "                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,",
+            "                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,",
+            "                NULL,",
+            "                LLM_FFN_SILU, LLM_FFN_PAR, il);",
+            "}",
+            "ggml_tensor * llama_model_qwen4exp::graph::build_ple(",
+            "        llm_graph_input_rs * inp, ggml_tensor * emb, ggml_tensor * hidden, int il) {",
+            "    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);",
+            "    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);",
+            "        // column k of the [kern, hc_dim] kernel is one weight per channel",
+            "        ggml_tensor * wk = ggml_cont(ctx0,",
+            "                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,",
+            "                        model.layers[il].ple_conv1d->nb[1],",
+            "                        k * model.layers[il].ple_conv1d->nb[0]));",
+            "        // this kernel keeps the file type, so cast it before it multiplies an f32 activation",
+            "        wk = ggml_reshape_1d(ctx0, wk, hc_dim);",
+            "        if (wk->type != GGML_TYPE_F32) {",
+            "            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);",
+            "        }",
+            "}",
+        ])
+        out_full = builder.transform_model_graph_qsa_and_decode_pairs(
+            builder.transform_model_graph_ple_fusion(synth_pt)
+        )
+        self.assertNotIn("ggml_cumsum", out_full)
+        self.assertIn("ggml_new_tensor_3d(ctx0, kq_mask->type, 1, n_kv + 1, n_tokens)", out_full)
+        for suffix in ("joined_gate", "joined_beta", "joined_ik", "joined_wv", "joined_up_shexp"):
+            self.assertIn(f'"{suffix}"', out_full)
+        self.assertEqual(out_full.count('#include "ple_precast_fusion.inc"'), 1)
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_qsa_and_decode_pairs(
+                builder.transform_model_graph_ple_fusion(synth_pt).replace("ggml_cumsum", "missing_cumsum")
+            )
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        helper_start = out_full.index("template <typename HdmdPtr>")
+        helper_end = out_full.index("\nvoid build_qkvz()")
+        helper_src = out_full[helper_start:helper_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probe_cpp = tmp_path / "pair_join_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    "#include <cassert>",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "#include <cstdio>",
+                    "#include <cstring>",
+                    "#include <set>",
+                    "#include <vector>",
+                    "#define GGML_ASSERT(x) assert(x)",
+                    "enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_Q4_0 = 2, GGML_TYPE_Q8_0 = 8 };",
+                    "struct MockBuf { std::uint8_t * base; std::size_t size; };",
+                    "using ggml_backend_buffer_t = MockBuf *;",
+                    "struct ggml_tensor {",
+                    "    ggml_type type = GGML_TYPE_Q8_0;",
+                    "    std::int64_t ne[4]{32, 1, 1, 1};",
+                    "    bool contig = true;",
+                    "    ggml_backend_buffer_t buffer = nullptr;",
+                    "    void * data = nullptr;",
+                    "    std::uint32_t flags = 7u;",
+                    "    char name[64] = \"w1\";",
+                    "};",
+                    "struct ggml_context { std::vector<ggml_tensor *> created; ~ggml_context() { for (auto * t : created) delete t; } };",
+                    "bool ggml_is_contiguous(const ggml_tensor * t) { return t->contig; }",
+                    "void * ggml_backend_buffer_get_base(ggml_backend_buffer_t b) { return b->base; }",
+                    "std::size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t b) { return b->size; }",
+                    "std::size_t ggml_nbytes(const ggml_tensor * t) {",
+                    "    const std::size_t blk = (t->type == GGML_TYPE_Q4_0) ? 18u : 34u;",
+                    "    return (static_cast<std::size_t>(t->ne[0]) / 32u) * blk * static_cast<std::size_t>(t->ne[1]);",
+                    "}",
+                    "ggml_tensor * ggml_new_tensor_2d(ggml_context * c, ggml_type tp, std::int64_t n0, std::int64_t n1) {",
+                    "    auto * t = new ggml_tensor(); t->type = tp; t->ne[0] = n0; t->ne[1] = n1; c->created.push_back(t); return t;",
+                    "}",
+                    "void ggml_format_name(ggml_tensor * t, const char * fmt, const char * a, const char * b) {",
+                    "    std::snprintf(t->name, sizeof(t->name), fmt, a, b);",
+                    "}",
+                    helper_src,
+                    "struct MockHdmd { std::set<const ggml_tensor *> rot; };",
+                    "int main() {",
+                    "    std::vector<std::uint8_t> arena(4096, 0);",
+                    "    MockBuf buf1{arena.data(), arena.size()};",
+                    "    MockBuf buf2{arena.data(), arena.size()};",
+                    "    ggml_context ctx;",
+                    "    MockHdmd * no_hdmd = nullptr;",
+                    "    ggml_tensor a{}, b{};",
+                    "    a.type = GGML_TYPE_Q8_0; a.ne[0] = 64; a.ne[1] = 4; a.buffer = &buf1; a.data = arena.data() + 128;",
+                    "    b.type = GGML_TYPE_Q8_0; b.ne[0] = 64; b.ne[1] = 6; b.buffer = &buf1; b.data = arena.data() + 128 + ggml_nbytes(&a);",
+                    "    ggml_tensor * j = qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, true, no_hdmd, \"joined_test\");",
+                    "    if (!j || j->ne[0] != 64 || j->ne[1] != 10 || j->data != a.data || j->buffer != &buf1) return 1;",
+                    "    // Non-adjacent pointer fails closed.",
+                    "    b.data = static_cast<std::uint8_t *>(b.data) + 34;",
+                    "    if (qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, true, no_hdmd, \"joined_test\") != nullptr) return 2;",
+                    "    b.data = arena.data() + 128 + ggml_nbytes(&a);",
+                    "    // Mismatched type, different buffer, active LoRA, Hadamard rotation, and buffer overflow fail closed.",
+                    "    b.type = GGML_TYPE_Q4_0;",
+                    "    if (qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, true, no_hdmd, \"joined_test\") != nullptr) return 3;",
+                    "    b.type = GGML_TYPE_Q8_0; b.buffer = &buf2;",
+                    "    if (qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, true, no_hdmd, \"joined_test\") != nullptr) return 4;",
+                    "    b.buffer = &buf1;",
+                    "    if (qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, false, no_hdmd, \"joined_test\") != nullptr) return 5;",
+                    "    MockHdmd hd; hd.rot.insert(&b);",
+                    "    if (qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, true, &hd, \"joined_test\") != nullptr) return 6;",
+                    "    buf1.size = 128 + ggml_nbytes(&a) + ggml_nbytes(&b) - 1;",
+                    "    if (qwen_try_join_adjacent_2d_weights(&ctx, &a, &b, true, no_hdmd, \"joined_test\") != nullptr) return 7;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "pair_join_probe.exe"
+            r_cc = subprocess.run(
+                [clangxx, "-std=c++20", str(probe_cpp), "-o", str(probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
 
 
 if __name__ == "__main__":

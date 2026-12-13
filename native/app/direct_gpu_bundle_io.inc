@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Layer-wide QD=8 zero-copy O_DIRECT preadv scatter-DMA engine for full Q2 expert bundles.
-// Reuses the already-admitted read-only O_DIRECT bundle descriptors (part-000..065) and
-// the existing 8 MiB (4 x 2 MiB, 16 KiB-aligned) Direct read window without opening extra
-// file descriptors or allocating additional PS5 Direct memory.
+// Layer-wide 8-core zero-copy O_DIRECT preadv scatter-DMA engine for full Q2 expert bundles
+// (part-000..065 + 3 primary hot-expert probe files, selective worker wakeup, contiguous-LBA striping).
 
 #include "direct_gpu_bundle_io.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -47,7 +46,8 @@ extern "C" ssize_t __wrap_pread(int fd, void * buf, std::size_t nbyte, qwen_io_o
 
 namespace {
 
-static std::atomic<int> g_direct_bundle_part_fd_plus1[66]{}; // 0 = unset, otherwise fd + 1
+static constexpr int kCapturedBundleSlotCount = 69; // 0..65 = part-000..065, 66..68 = primary Q2 bundle probes
+static std::atomic<int> g_direct_bundle_part_fd_plus1[kCapturedBundleSlotCount]{}; // 0 = unset, otherwise fd + 1
 static std::atomic<void *> g_direct_bundle_shared_window{nullptr};
 static std::atomic<std::uint64_t> g_direct_bundle_batches{0};
 static std::atomic<std::uint64_t> g_direct_bundle_preadv_ok{0};
@@ -127,7 +127,6 @@ static std::uint8_t * resolve_vk_direct_bank_base(ggml_tensor * tensor, std::siz
     }
     std::uint8_t * candidate = static_cast<std::uint8_t *>(lease->ptr) + toff;
 
-    // Two-pattern bidirectional canary check at the unused sentinel tail slot (g.n_slots * bank->nb[2]).
     const std::size_t canary_off = tbytes - 16u;
     std::uint64_t saved = 0;
     ggml_backend_tensor_get(tensor, &saved, canary_off, sizeof(saved));
@@ -160,14 +159,48 @@ static std::uint8_t * resolve_vk_direct_bank_base(ggml_tensor * tensor, std::siz
 
 static int parse_full_bundle_part_index(const char * path) noexcept {
     if (!path) return -1;
-    if (!std::strstr(path, "qwen-full-bundles-")) return -1;
-    const char * p = std::strstr(path, "/part-");
-    if (!p) return -1;
-    p += 6;
-    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return -1;
-    if (std::strcmp(p + 3, ".bin") != 0) return -1;
-    const int idx = (p[0] - '0') * 100 + (p[1] - '0') * 10 + (p[2] - '0');
-    return (idx >= 0 && idx < 66) ? idx : -1;
+    if (std::strstr(path, "qwen-full-bundles-")) {
+        const char * p = std::strstr(path, "/part-");
+        if (!p) return -1;
+        p += 6;
+        if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9') return -1;
+        if (std::strcmp(p + 3, ".bin") != 0) return -1;
+        const int idx = (p[0] - '0') * 100 + (p[1] - '0') * 10 + (p[2] - '0');
+        return (idx >= 0 && idx < 66) ? idx : -1;
+    }
+    if (std::strstr(path, "qwen-Q2-bundle-probe-e51afcf0c180afeb0f38c44c19adfc0c.bin")) return 66;
+    if (std::strstr(path, "qwen-Q2-bundle-probe-62617875aad303f053170624d1b54e3b.bin")) return 67;
+    if (std::strstr(path, "qwen-Q2-bundle-probe-6f33936aafe0aba2f2b8298c05e7f705.bin")) return 68;
+    return -1;
+}
+
+static inline bool qwen_resolve_bundle_fd_and_offset(int bidx, int * out_fd, std::uint64_t * out_offset) noexcept {
+    if (!out_fd || !out_offset || bidx < 0) return false;
+    int slot_idx = -1;
+    unsigned local_ord = 0;
+    if (bidx >= 4096) {
+        const unsigned ordinal = static_cast<unsigned>(bidx - 4096);
+        const unsigned part = ordinal / 348u;
+        if (part >= 66u) return false;
+        slot_idx = static_cast<int>(part);
+        local_ord = ordinal % 348u;
+    } else if (bidx < 336) {
+        slot_idx = 66;
+        local_ord = static_cast<unsigned>(bidx);
+    } else if (bidx >= 512 && bidx < 596) {
+        slot_idx = 67;
+        local_ord = static_cast<unsigned>(bidx - 512);
+    } else if (bidx >= 1024 && bidx < 2048) {
+        slot_idx = 68;
+        local_ord = static_cast<unsigned>(bidx - 1024);
+    } else {
+        return false;
+    }
+    const int fd_p1 = g_direct_bundle_part_fd_plus1[slot_idx].load(std::memory_order_relaxed);
+    if (fd_p1 <= 0) return false;
+    *out_fd = fd_p1 - 1;
+    *out_offset = static_cast<std::uint64_t>(local_ord) * 1540096ULL;
+    return true;
 }
 
 struct DirectBundleJob {
@@ -180,7 +213,8 @@ struct DirectBundleJob {
 };
 
 class DirectGpuBundlePool {
-    static constexpr unsigned kWorkers = 8; // Matches PS5 8 physical Zen 2 cores (measured optimum vs QD=4/QD=12)
+    static constexpr unsigned kWorkers = 7;   // 1 calling main thread + up to 7 workers = 8 physical PS5 Zen 2 cores
+    static constexpr unsigned kMaxLanes = 8;
     static constexpr std::size_t kBundleStride = 1540096;
     static constexpr std::size_t kBundlePayload = 1536000;
     static constexpr std::size_t kGateBytes = 537600;
@@ -188,93 +222,109 @@ class DirectGpuBundlePool {
     static constexpr std::size_t kDownBytes = 460800;
     static constexpr std::size_t kLeaseStride = 2u << 20;
 
+    struct alignas(64) LaneStripe {
+        std::atomic<unsigned> cursor{0};
+        unsigned end = 0;
+    };
+
     std::mutex mtx_;
-    std::condition_variable cv_work_;
+    std::array<std::condition_variable, kWorkers> cv_worker_{};
     std::condition_variable cv_done_;
     std::array<std::thread, kWorkers> threads_{};
+    std::array<std::uint64_t, kWorkers> worker_epoch_{};
     bool started_ = false;
     bool stop_ = false;
 
     const DirectBundleJob * jobs_ = nullptr;
     unsigned job_count_ = 0;
+    unsigned active_lanes_ = 0;
+    unsigned active_workers_ = 0;
     std::uint8_t * window_base_ = nullptr;
-    std::atomic<unsigned> cursor_{0};
+    std::array<LaneStripe, kMaxLanes> stripes_{};
     std::atomic<unsigned> finished_workers_{0};
     std::atomic<bool> batch_error_{false};
-    std::uint64_t epoch_ = 0;
 
-    void worker_loop(unsigned lane) noexcept {
-        std::uint64_t seen_epoch = 0;
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lk(mtx_);
-                cv_work_.wait(lk, [&] { return stop_ || epoch_ != seen_epoch; });
-                if (stop_) return;
-                seen_epoch = epoch_;
+    static bool execute_one_job(const DirectBundleJob & j, std::uint8_t * lease) noexcept {
+        const int pmode = g_direct_bundle_preadv_mode.load(std::memory_order_relaxed);
+        const bool aligned_16k =
+            ((reinterpret_cast<std::uintptr_t>(j.dst0) & 16383u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(j.dst1) & 16383u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(j.dst2) & 16383u) == 0u);
+        if (pmode == 0 || pmode == 1 || (pmode == 2 && aligned_16k)) {
+            struct iovec iov[3] = {
+                { j.dst0, kGateBytes },
+                { j.dst1, kUpBytes },
+                { j.dst2, kDownBytes },
+            };
+            const ssize_t got_v = call_preadv_scatter(j.fd, iov, 3, static_cast<qwen_io_off_t>(j.file_offset));
+            if (got_v == static_cast<ssize_t>(kBundlePayload)) {
+                if (pmode == 0 && !aligned_16k) {
+                    g_direct_bundle_preadv_mode.store(1, std::memory_order_relaxed);
+                }
+                g_direct_bundle_preadv_ok.fetch_add(1, std::memory_order_relaxed);
+                return true;
             }
+            const int err = errno;
+            std::int32_t expected_err = 0;
+            g_direct_bundle_first_preadv_errno.compare_exchange_strong(expected_err, err ? err : -1);
+            if (aligned_16k) {
+                g_direct_bundle_preadv_mode.store(3, std::memory_order_relaxed);
+            } else if (pmode == 0) {
+                g_direct_bundle_preadv_mode.store(2, std::memory_order_relaxed);
+            }
+        }
+        if (!lease) return false;
+        const ssize_t got = __real_pread(j.fd, lease, kBundleStride, static_cast<qwen_io_off_t>(j.file_offset));
+        if (got != static_cast<ssize_t>(kBundleStride)) return false;
+        std::memcpy(j.dst0, lease, kGateBytes);
+        std::memcpy(j.dst1, lease + kGateBytes, kUpBytes);
+        std::memcpy(j.dst2, lease + kGateBytes + kUpBytes, kDownBytes);
+        g_direct_bundle_worker_parallel_ok.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
 
-            std::uint8_t * lease = (lane < 4u) ? (window_base_ + static_cast<std::size_t>(lane) * kLeaseStride) : nullptr;
+    void run_lane(unsigned lane, std::uint8_t * lease, unsigned total_lanes) noexcept {
+        for (unsigned step = 0; step < total_lanes; ++step) {
+            const unsigned s = (lane + step) % total_lanes;
+            const unsigned end_s = stripes_[s].end;
             for (;;) {
                 if (!lease && g_direct_bundle_preadv_mode.load(std::memory_order_relaxed) == 3) {
-                    break;
+                    return;
                 }
-                const unsigned idx = cursor_.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= job_count_) break;
-                if (batch_error_.load(std::memory_order_relaxed)) break;
-
-                const DirectBundleJob & j = jobs_[idx];
-                bool done = false;
-
-                const int pmode = g_direct_bundle_preadv_mode.load(std::memory_order_relaxed);
-                const bool aligned_16k =
-                    ((reinterpret_cast<std::uintptr_t>(j.dst0) & 16383u) == 0u) &&
-                    ((reinterpret_cast<std::uintptr_t>(j.dst1) & 16383u) == 0u) &&
-                    ((reinterpret_cast<std::uintptr_t>(j.dst2) & 16383u) == 0u);
-                if (pmode == 0 || pmode == 1 || (pmode == 2 && aligned_16k)) {
-                    struct iovec iov[3];
-                    iov[0].iov_base = j.dst0;
-                    iov[0].iov_len = kGateBytes;
-                    iov[1].iov_base = j.dst1;
-                    iov[1].iov_len = kUpBytes;
-                    iov[2].iov_base = j.dst2;
-                    iov[2].iov_len = kDownBytes;
-                    const ssize_t got_v = call_preadv_scatter(j.fd, iov, 3, static_cast<qwen_io_off_t>(j.file_offset));
-                    if (got_v == static_cast<ssize_t>(kBundlePayload)) {
-                        if (pmode == 0 && !aligned_16k) {
-                            g_direct_bundle_preadv_mode.store(1, std::memory_order_relaxed);
-                        }
-                        g_direct_bundle_preadv_ok.fetch_add(1, std::memory_order_relaxed);
-                        done = true;
-                    } else {
-                        const int err = errno;
-                        std::int32_t expected_err = 0;
-                        g_direct_bundle_first_preadv_errno.compare_exchange_strong(expected_err, err ? err : -1);
-                        if (aligned_16k) {
-                            g_direct_bundle_preadv_mode.store(3, std::memory_order_relaxed);
-                        } else if (pmode == 0) {
-                            g_direct_bundle_preadv_mode.store(2, std::memory_order_relaxed);
-                        }
-                    }
+                if (batch_error_.load(std::memory_order_relaxed)) {
+                    return;
                 }
-
-                if (!done) {
-                    if (!lease) {
-                        batch_error_.store(true, std::memory_order_relaxed);
-                        break;
-                    }
-                    const ssize_t got = __real_pread(j.fd, lease, kBundleStride, static_cast<qwen_io_off_t>(j.file_offset));
-                    if (got != static_cast<ssize_t>(kBundleStride)) {
-                        batch_error_.store(true, std::memory_order_relaxed);
-                        break;
-                    }
-                    std::memcpy(j.dst0, lease, kGateBytes);
-                    std::memcpy(j.dst1, lease + kGateBytes, kUpBytes);
-                    std::memcpy(j.dst2, lease + kGateBytes + kUpBytes, kDownBytes);
-                    g_direct_bundle_worker_parallel_ok.fetch_add(1, std::memory_order_relaxed);
+                const unsigned idx = stripes_[s].cursor.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= end_s) break;
+                if (!execute_one_job(jobs_[idx], lease)) {
+                    batch_error_.store(true, std::memory_order_relaxed);
+                    return;
                 }
             }
+        }
+    }
 
-            if (finished_workers_.fetch_add(1, std::memory_order_acq_rel) + 1 == kWorkers) {
+    void worker_loop(unsigned w) noexcept {
+        std::uint64_t seen_epoch = 0;
+        const unsigned lane = w + 1u;
+        for (;;) {
+            unsigned target_workers = 0;
+            unsigned total_lanes = 0;
+            std::uint8_t * win = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_worker_[w].wait(lk, [&] { return stop_ || worker_epoch_[w] != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = worker_epoch_[w];
+                target_workers = active_workers_;
+                total_lanes = active_lanes_;
+                win = window_base_;
+            }
+
+            std::uint8_t * lease = (lane < 4u) ? (win + static_cast<std::size_t>(lane) * kLeaseStride) : nullptr;
+            run_lane(lane, lease, total_lanes);
+
+            if (finished_workers_.fetch_add(1u, std::memory_order_acq_rel) + 1u == target_workers) {
                 std::lock_guard<std::mutex> lk(mtx_);
                 cv_done_.notify_one();
             }
@@ -283,8 +333,8 @@ class DirectGpuBundlePool {
 
     void ensure_started() {
         if (started_) return;
-        for (unsigned i = 0; i < kWorkers; ++i) {
-            threads_[i] = std::thread([this, i] { worker_loop(i); });
+        for (unsigned w = 0; w < kWorkers; ++w) {
+            threads_[w] = std::thread([this, w] { worker_loop(w); });
         }
         started_ = true;
     }
@@ -297,7 +347,9 @@ public:
             if (!started_) return;
             stop_ = true;
         }
-        cv_work_.notify_all();
+        for (unsigned w = 0; w < kWorkers; ++w) {
+            cv_worker_[w].notify_one();
+        }
         for (auto & t : threads_) {
             if (t.joinable()) t.join();
         }
@@ -306,62 +358,49 @@ public:
     bool execute_batch(const DirectBundleJob * jobs, unsigned count, std::uint8_t * shared_window) {
         if (!jobs || count == 0 || !shared_window) return false;
         if (count == 1) {
-            const DirectBundleJob & j = jobs[0];
-            const int pmode = g_direct_bundle_preadv_mode.load(std::memory_order_relaxed);
-            const bool aligned_16k =
-                ((reinterpret_cast<std::uintptr_t>(j.dst0) & 16383u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(j.dst1) & 16383u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(j.dst2) & 16383u) == 0u);
-            if (pmode == 0 || pmode == 1 || (pmode == 2 && aligned_16k)) {
-                struct iovec iov[3] = {
-                    { j.dst0, kGateBytes },
-                    { j.dst1, kUpBytes },
-                    { j.dst2, kDownBytes },
-                };
-                const ssize_t got_v = call_preadv_scatter(j.fd, iov, 3, static_cast<qwen_io_off_t>(j.file_offset));
-                if (got_v == static_cast<ssize_t>(kBundlePayload)) {
-                    if (pmode == 0 && !aligned_16k) {
-                        g_direct_bundle_preadv_mode.store(1, std::memory_order_relaxed);
-                    }
-                    g_direct_bundle_preadv_ok.fetch_add(1, std::memory_order_relaxed);
-                    g_direct_bundle_batches.fetch_add(1, std::memory_order_relaxed);
-                    return true;
-                }
-                const int err = errno;
-                std::int32_t expected_err = 0;
-                g_direct_bundle_first_preadv_errno.compare_exchange_strong(expected_err, err ? err : -1);
-                if (aligned_16k) g_direct_bundle_preadv_mode.store(3, std::memory_order_relaxed);
-                else if (pmode == 0) g_direct_bundle_preadv_mode.store(2, std::memory_order_relaxed);
-            }
-            const ssize_t got = __real_pread(j.fd, shared_window, kBundleStride, static_cast<qwen_io_off_t>(j.file_offset));
-            if (got != static_cast<ssize_t>(kBundleStride)) return false;
-            std::memcpy(j.dst0, shared_window, kGateBytes);
-            std::memcpy(j.dst1, shared_window + kGateBytes, kUpBytes);
-            std::memcpy(j.dst2, shared_window + kGateBytes + kUpBytes, kDownBytes);
-            g_direct_bundle_worker_parallel_ok.fetch_add(1, std::memory_order_relaxed);
+            if (!execute_one_job(jobs[0], shared_window)) return false;
             g_direct_bundle_batches.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
 
-        std::unique_lock<std::mutex> lk(mtx_);
-        ensure_started();
-        jobs_ = jobs;
-        job_count_ = count;
-        window_base_ = shared_window;
-        cursor_.store(0, std::memory_order_relaxed);
-        finished_workers_.store(0, std::memory_order_relaxed);
-        batch_error_.store(false, std::memory_order_relaxed);
-        ++epoch_;
-        lk.unlock();
+        const unsigned max_lanes =
+            (g_direct_bundle_preadv_mode.load(std::memory_order_relaxed) == 3) ? 4u : kMaxLanes;
+        const unsigned total_lanes = std::min<unsigned>(count, max_lanes);
+        const unsigned wake_n = total_lanes - 1u;
 
-        cv_work_.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ensure_started();
+            jobs_ = jobs;
+            job_count_ = count;
+            active_lanes_ = total_lanes;
+            active_workers_ = wake_n;
+            window_base_ = shared_window;
+            for (unsigned lane = 0; lane < total_lanes; ++lane) {
+                stripes_[lane].cursor.store((lane * count) / total_lanes, std::memory_order_relaxed);
+                stripes_[lane].end = ((lane + 1u) * count) / total_lanes;
+            }
+            finished_workers_.store(0u, std::memory_order_relaxed);
+            batch_error_.store(false, std::memory_order_relaxed);
+            for (unsigned w = 0; w < wake_n; ++w) {
+                ++worker_epoch_[w];
+            }
+        }
 
-        lk.lock();
-        cv_done_.wait(lk, [&] { return finished_workers_.load(std::memory_order_acquire) == kWorkers; });
-        const bool ok = !batch_error_.load(std::memory_order_relaxed);
-        jobs_ = nullptr;
-        job_count_ = 0;
-        lk.unlock();
+        for (unsigned w = 0; w < wake_n; ++w) {
+            cv_worker_[w].notify_one();
+        }
+
+        run_lane(0u, shared_window, total_lanes);
+
+        bool ok = false;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_done_.wait(lk, [&] { return finished_workers_.load(std::memory_order_acquire) == wake_n; });
+            ok = !batch_error_.load(std::memory_order_relaxed);
+            jobs_ = nullptr;
+            job_count_ = 0;
+        }
 
         if (ok) {
             g_direct_bundle_batches.fetch_add(1, std::memory_order_relaxed);
@@ -383,11 +422,9 @@ extern "C" int __wrap_open(const char * path, int flags, ...) {
         va_end(ap);
     }
     const int fd = __real_open(path, flags, mode);
-    if (fd >= 0) {
+    if (fd >= 0 && (flags & (O_WRONLY | O_RDWR)) == 0) {
         const int part = parse_full_bundle_part_index(path);
-        // Keep only the first persistent O_DIRECT descriptor (admit_throughput_bundles
-        // temporarily opens and closes a second descriptor to verify named inode identity).
-        if (part >= 0 && (flags & O_DIRECT)) {
+        if (part >= 0 && ((flags & O_DIRECT) != 0 || part >= 66)) {
             int expected = 0;
             g_direct_bundle_part_fd_plus1[part].compare_exchange_strong(expected, fd + 1, std::memory_order_acq_rel);
         }
@@ -397,7 +434,7 @@ extern "C" int __wrap_open(const char * path, int flags, ...) {
 
 extern "C" int __wrap_close(int fd) {
     if (fd >= 0) {
-        for (int i = 0; i < 66; ++i) {
+        for (int i = 0; i < kCapturedBundleSlotCount; ++i) {
             int expected = fd + 1;
             g_direct_bundle_part_fd_plus1[i].compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
         }
@@ -426,7 +463,7 @@ extern "C" void qwen_direct_bundle_io_stats(QwenDirectBundleIoStats * out) {
     out->fallback_bundles = g_direct_bundle_fallback.load(std::memory_order_relaxed);
     out->first_preadv_errno = g_direct_bundle_first_preadv_errno.load(std::memory_order_relaxed);
     std::uint32_t fds = 0;
-    for (int i = 0; i < 66; ++i) {
+    for (int i = 0; i < kCapturedBundleSlotCount; ++i) {
         if (g_direct_bundle_part_fd_plus1[i].load(std::memory_order_relaxed) > 0) ++fds;
     }
     out->captured_fds = fds;
