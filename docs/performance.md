@@ -2,14 +2,16 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`m2b2_zero_split_exact_gpu_router`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
 `n4b_ple_precast_and_joined_kv_fusion` + `d1b_radv_mid_split_gl2_retention` +
 `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` +
 `d2_profile_isolated_persistent_shader_cache` +
-`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`). Results come from bounded native validation and
+`s1b_ps5_q80_vec_and_matmul_id_active_col_cull` +
+`m2a_uma_stream_load_zero_submit_moe_sync` +
+`m2b2_zero_split_exact_gpu_router`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -166,7 +168,10 @@ and PLE fusion) extensions:
 | `d3b2_d2_cold_populate_shader_cache` (first populate) | **17 / 17** | 17.374 / 21.200 tok/s | 17,929.0 ms / 15.171 tok/s | 25.89 tok/s / 50,394.6 MB | 14.786 / 16.327 tok/s | 119,646.3 ms | Cold-populate pass |
 | `d3b2_d2_radv_compute_gl2_and_shader_cache` (warm cache) | **17 / 17** | 17.542 / 21.202 tok/s | 17,910.2 ms / 15.159 tok/s | 25.77 tok/s / 50,394.6 MB | 14.823 / 16.328 tok/s | 118,421.4 ms | Adopted (Combined D1B+D3B2+D2) |
 | `s1a_ps5_wave64_moe_q2k_q20_vec_shaders` (warm cache) | 17 / 17 | 17.521 / 21.191 tok/s | 17,953.5 ms / 15.188 tok/s | 25.75 tok/s / 50,394.6 MB | 14.812 / 16.331 tok/s | 118,499.6 ms | Rejected (neutral; DRAM-bound) |
-| `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` (warm cache) | **17 / 17** | **17.537 / 21.239 tok/s** | **17,662.0 ms** / **15.161 tok/s** | **26.19 tok/s** / 50,394.6 MB | **14.858 / 16.308 tok/s** | **117,302.7 ms** | **Adopted (Stage S1B)** |
+| `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` (warm cache) | **17 / 17** | 17.537 / 21.239 tok/s | 17,662.0 ms / 15.161 tok/s | 26.19 tok/s / 50,394.6 MB | 14.858 / 16.308 tok/s | 117,302.7 ms | Adopted (Stage S1B) |
+| `m2a_uma_stream_load_zero_submit_moe_sync` (warm cache) | **17 / 17** | 18.518 / 22.601 tok/s | 17,603.2 ms / 15.919 tok/s | 26.22 tok/s / 50,394.6 MB | 15.539 / 17.125 tok/s | 115,338.1 ms | Extended in M2B2 |
+| `m2b_fused_topk_moe_single_split_decode` (warm cache) | 6 / 17 | 20.156 / 24.378 tok/s | 17,614.0 ms / 16.164 tok/s | 25.62 tok/s / 52,915.2 MB | 15.679 / 15.617 tok/s | 115,986.7 ms | Refined in M2B2 (`topk_moe` 1-ULP drift) |
+| `m2b2_zero_split_exact_gpu_router` (warm cache) | **17 / 17** | **19.363 / 23.747 tok/s** | **17,598.7 ms** / **16.488 tok/s** | **26.26 tok/s** / 50,394.6 MB | **16.074 / 17.866 tok/s** | **114,009.3 ms** | **Adopted (Stage M2B2)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -392,7 +397,49 @@ requests (`LP2` 761-token prefill **29,534.7 -> 29,053.5 ms / 26.19 tok/s**,
 `-481.2 ms`; Cohort B follow-up prefill **17,910.2 -> 17,662.0 ms**, `-248.2 ms`;
 `R3` **10,387.9 -> 10,229.9 ms**; `R4` exact decode **24.747 tok/s**), and
 cutting 17-case suite total by **-1,118.7 ms** to **117,302.7 ms**
-(**-65,866.3 ms / -35.96%** vs `0_baseline`).
+(**-65,866.3 ms / -35.96%** vs `0_baseline`). Building cumulatively on `s1b`,
+Stage M2 eliminated the 48-layer CPU<->GPU MoE synchronization and router-split
+round-trips across three measured refinements: **`m2a_uma_stream_load_zero_submit_moe_sync`**
+(`native/app/uma_stream_read.h`, `native/app/scheduler_slot_maps.h`,
+`native/app/completed_expert_routes.cpp`) replaced 48 per-step
+`ggml_backend_tensor_get_async(sel)` and `ggml_backend_tensor_set_async(slot_map)`
+staging command-buffer submits with zero-submit UMA reads/writes when route
+capture is inactive and added an idle-GPU 32-byte-aligned AVX2
+`_mm256_stream_load_si256` (`VMOVNTDQA`) non-temporal burst fast-path to
+`ggml_vk_buffer_read_2d` (59,202 direct UMA reads, 0 fallback staged reads,
+10,065 direct `slot_map` writes), preserving **17 / 17** exact greedy parity
+and **157 / 157** warm shader cache hits while lifting `R2`/`R4` exact decode to
+**26.411 / 26.294 tok/s** and cutting suite total by **-1,964.6 ms** to
+**115,338.1 ms**; `m2b_fused_topk_moe_single_split_decode` tracked whether
+`qwen_app_routing_event_begin()` latched any non-zero residency snapshot since
+`qwen_app_route_begin()` (`--wrap=qwen_app_route_begin`,
+`--wrap=qwen_app_routing_event_begin`), elided the unlatched identity CPU
+`qwen_cache_rank` node so `ggml-vulkan` fused the router into `topk_moe_f32`
+(`TOPK_MOE_EARLY_SOFTMAX_NORM`), and reset `vk_ctx->last_total_flops = 0` across
+serialized decode split boundaries (`qwen_reset_vk_serialized_flops_cap()` —
+uncovering and fixing the `flops_per_submit = last_total_flops / 40` sub-batch
+shattering that had broken historical `G1` and `N1B` into ~480 fence stalls per
+token), lifting `R2`/`R4` to **29.360 / 29.204 tok/s** (`vk_graph_calls`
+`57,508 -> 31,535`) but introducing 1-ULP rounding drift between
+`topk_moe.comp`'s stride-64 subgroup softmax / `1.0f / wt_sum` reciprocal
+multiply and unfused `soft_max_f32` + `div_f32` (**6 / 17** greedy parity,
+`+1,641` extra `LP2` SLRU misses); and **`m2b2_zero_split_exact_gpu_router`**
+(enabled by default in `tools/build_openai_api_server.py`) replaced the
+unlatched CPU `ggml_map_custom1(qwen_app_route_rank)` split with a zero-cost
+`ggml_view_2d` alias that eliminates all 48 per-token CPU `qwen_cache_rank`
+scheduler splits and `ffn_moe_probs` readbacks (`vk_graph_calls` `57,508 ->
+30,800`, `-26,708` graph splits; `32,466` zero-submit `VMOVNTDQA` UMA reads;
+`27,413` serialized FLOPs-cap resets keeping merged ~100-node decode splits in
+1 unbroken command buffer) while executing the exact 0-ULP bit-identical GPU
+`soft_max_f32 -> argsort_f32 -> div_f32` router shaders — restoring **17 / 17**
+exact greedy token parity and **157 / 157** warm shader cache hits, lifting
+`R2`/`R4` exact-prefix decode to **27.932 / 27.739 tok/s** (**+13.85% / +12.09%**
+vs `s1b`, **+83.65% / +82.39%** vs `2_prefix_reuse`), Cohort A mean / warm-exact
+decode to **19.363 / 23.747 tok/s**, Cohort B mean decode to **16.488 tok/s**
+(**17,598.7 ms** follow-up prefill), 761-token `LP2` prefill to **28,976.2 ms
+(26.26 tok/s)**, `LP3`/`LP4` recovery to **16.074 / 17.866 tok/s**, and cutting
+full 17-request suite total by **-3,293.5 ms** vs `s1b` (**-4,412.2 ms** vs
+`d3b2_d2`) to **114,009.3 ms** (**-69,159.8 ms / -37.76%** vs `0_baseline`).
 
 ## New results
 

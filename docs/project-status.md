@@ -22,7 +22,7 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (retained across requests on a single inference worker thread) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token boundary & `kpool`-aligned turn-end snapshots) |
-| Steady-state serving path | `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, layer-wide QD=8 zero-copy `O_DIRECT` `preadv` scatter DMA directly into GPU Direct cache banks, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` light `BOTTOM_OF_PIPE_TS` completion `GCR` + mid-chain preamble `GL2` retention + non-graphics compute queue CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, and PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec` compute shaders) |
+| Steady-state serving path | `m2b2_zero_split_exact_gpu_router` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, layer-wide QD=8 zero-copy `O_DIRECT` `preadv` scatter DMA directly into GPU Direct cache banks, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` light `BOTTOM_OF_PIPE_TS` completion `GCR` + mid-chain preamble `GL2` retention + non-graphics compute queue CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec` compute shaders, idle-GPU AVX2 `VMOVNTDQA` zero-submit UMA MoE `sel`/`slot_map` synchronization, and 0-ULP `ggml_view_2d` single-split GPU decode routing with serialized FLOPs-cap reset) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `d03eaf7e…`, selected `cumulative-compute-gl2-cache` |
@@ -33,7 +33,7 @@ Their settings must not replace actual latest request observations. The lock
 file describes source pins and original preparation; deployment receipts describe
 later optimized profiles.
 
-## OpenAI-compatible server integration (2026-12-07 to 2026-12-12)
+## OpenAI-compatible server integration (2026-12-07 to 2026-12-13)
 
 A standalone headless OpenAI-compatible HTTP/SSE server (`native/app/openai_server.h`,
 `native/app/qwen_api_optim.h`, `native/app/qwen_api_tail.inc` and
@@ -55,12 +55,21 @@ scatter DMA directly into two-canary-verified GPU Direct expert-cache banks
 (`n2b_qd8_zero_copy_gpu_direct_preadv`), and non-speculative recurrent
 rollback-slot elision (`n_rs_seq = 0`, +112 MiB Direct VRAM freed) combined with
 persistent F32 pre-cast PLE conv1d tap weights and 1-token `ple_key + ple_value`
-matvec fusion (`n4b_ple_precast_and_joined_kv_fusion`) were adopted after
-demonstrating exact-prefix, shared-prefix, long-prefill (**25.70 tok/s**) and
-interleaved multi-turn prefill/TTFT reductions (**18,092.8 ms** follow-up
-prefill, **-58.70%**) plus ~28-38% decode throughput gains over `2_prefix_reuse`
-(exact-prefix **21.795 / 21.846 tok/s** and **25.290 tok/s** fully warm,
-single-turn mean **15.897 tok/s**, suite total **122,706.4 ms**, **-33.01%**)
+matvec fusion (`n4b_ple_precast_and_joined_kv_fusion`), RADV non-graphics
+compute queue CB/DB EOP wait elision & barrier `GL2` retention combined with
+Blake3 profile-isolated persistent shader/pipeline caching
+(`d3b2_d2_radv_compute_gl2_and_shader_cache`), PS5 `gfx1013` sparse-tile
+`matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec` compute shaders
+(`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`), and idle-GPU AVX2
+`VMOVNTDQA` zero-submit UMA MoE synchronization (`m2a`) combined with 0-ULP
+`ggml_view_2d` single-split GPU decode routing and serialized FLOPs-cap reset
+(`m2b2_zero_split_exact_gpu_router`) were adopted after
+demonstrating exact-prefix, shared-prefix, long-prefill (**26.26 tok/s**) and
+interleaved multi-turn prefill/TTFT reductions (**17,598.7 ms** follow-up
+prefill, **-59.83%**) plus ~61-84% decode throughput gains over `2_prefix_reuse`
+(exact-prefix **27.932 / 27.739 tok/s**, single-turn mean **19.363 tok/s**,
+warm/exact mean **23.747 tok/s**, multi-turn mean **16.488 tok/s**, suite total
+**114,009.3 ms**, **-37.76%**)
 with **17/17** exact greedy token parity and clean in-place restart stability.
 Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
 freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
@@ -77,9 +86,14 @@ post-trunk `n_outputs = 0` short-circuit on non-final prefill chunks
 bounded two-use recompute (`r2_compiler_vector_half_recompute`), forced
 `kpool`-aligned ChatML boundary turn-end capture (`r4_pigeonhole_kpool_turn_end`),
 CPU/GPU decode router-split rewrites (`n1_fused_cpu_router_single_split`,
-`n1b_gpu_residency_rank_single_split`), and confidence-gated tail demotion /
-`k = 4` expert-count reduction (`n3a_confidence_gated_resident_tail_routing`,
-`n3b_k4_expert_routing_screen`) were benchmarked on live HTTP workloads and
+`n1b_gpu_residency_rank_single_split`, and fused `topk_moe.comp`
+`m2b_fused_topk_moe_single_split_decode` whose 1-ULP `1.0f / wt_sum` reciprocal
+multiply drifted to `6/17` before `m2b2` restored `17/17` via `ggml_view_2d`),
+1-token MoE `Q2_K`/`Q2_0` Wave64 vector shader rewrites
+(`s1a_ps5_wave64_moe_q2k_q20_vec_shaders`, DRAM-bandwidth bound), and
+confidence-gated tail demotion / `k = 4` expert-count reduction
+(`n3a_confidence_gated_resident_tail_routing`, `n3b_k4_expert_routing_screen`)
+were benchmarked on live HTTP workloads and
 excluded because none added consistent net speedup with 17/17 exact greedy
 parity and uncompromised multi-turn generation quality. See
 [performance](performance.md) and [application](application.md).

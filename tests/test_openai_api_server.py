@@ -81,11 +81,14 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "s1b_ps5_q80_vec_and_matmul_id_active_col_cull"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "m2b2_zero_split_exact_gpu_router"', out_default)
         self.assertIn('"RADV_PS5_PROFILE_CACHE_ID"', out_default)
         self.assertIn('"MESA_DISK_CACHE_DATABASE_EXCLUSIVE"', out_default)
         self.assertIn('"shader_cache"', out_default)
         self.assertIn('"ps5_compute_shaders"', out_default)
+        self.assertIn('"m2a_uma_sync"', out_default)
+        self.assertIn('"m2b_fused_rank"', out_default)
+        self.assertIn("qwen_reset_vk_serialized_flops_cap()", out_default)
         self.assertIn('"startup_timings"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
@@ -569,6 +572,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t);",
                     "void ggml_backend_buffer_free(ggml_backend_buffer_t);",
                     "const char * ggml_backend_name(ggml_backend_t);",
+                    "void ggml_backend_synchronize(ggml_backend_t);",
                     "void ggml_backend_tensor_set(ggml_tensor *, const void *, size_t, size_t);",
                     "void ggml_backend_tensor_set_async(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);",
                     "void ggml_backend_tensor_get(const ggml_tensor *, void *, size_t, size_t);",
@@ -586,7 +590,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "#include <vector>",
                     "static std::vector<uint8_t> g_dev(8192, 0);",
                     "static std::vector<ggml_tensor *> g_tensors;",
-                    "static unsigned g_async_sets = 0, g_real_gets = 0, g_real_syncs = 0;",
+                    "static unsigned g_async_sets = 0, g_sync_sets = 0, g_backend_syncs = 0, g_real_gets = 0, g_real_syncs = 0;",
                     "ggml_context * ggml_init(ggml_init_params) { return new ggml_context{1}; }",
                     "void ggml_free(ggml_context * c) { for (auto * t : g_tensors) delete t; g_tensors.clear(); delete c; }",
                     "ggml_tensor * ggml_new_tensor_1d(ggml_context *, ggml_type tp, int64_t n) {",
@@ -604,7 +608,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t) { return g_dev.size(); }",
                     "void ggml_backend_buffer_free(ggml_backend_buffer_t) {}",
                     "const char * ggml_backend_name(ggml_backend_t) { return \"MockCPU\"; }",
-                    "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, size_t offs, size_t n) { std::memcpy((uint8_t *)t->data + offs, src, n); }",
+                    "void ggml_backend_synchronize(ggml_backend_t) { ++g_backend_syncs; }",
+                    "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, size_t offs, size_t n) { ++g_sync_sets; std::memcpy((uint8_t *)t->data + offs, src, n); }",
                     "void ggml_backend_tensor_set_async(ggml_backend_t, ggml_tensor * t, const void * src, size_t offs, size_t n) { ++g_async_sets; std::memcpy((uint8_t *)t->data + offs, src, n); }",
                     "void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, size_t offs, size_t n) { std::memcpy(dst, (const uint8_t *)t->data + offs, n); }",
                     "ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t b, ggml_tensor * t, void * addr) { t->buffer = b; t->data = addr; return GGML_STATUS_SUCCESS; }",
@@ -618,13 +623,15 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "    ggml_tensor src{}, dst{}; src.data = host_map.data();",
                     "    qwen_app::scheduler_slot_map_reuse.store(true);",
                     "    qwen_app::SchedulerSlotMaps maps(&dummy_backend, {&src}, 3712);",
+                    "    if (g_sync_sets != 1 || g_async_sets != 0) return 1;",
                     "    if (!maps.bind_before_allocation(&dummy_backend, &src, &dst, 0)) return 1;",
                     "    if (maps.try_skip_unchanged(&dummy_backend, 0, &src, &dst)) return 2;",
-                    "    if (!maps.publish(&dummy_backend, 0, &src, &dst) || g_async_sets != 1) return 3;",
+                    "    if (!maps.publish(&dummy_backend, 0, &src, &dst) || g_async_sets != 0 || g_backend_syncs != 1 || g_sync_sets != 2) return 3;",
                     "    const auto reused_before = qwen_app::scheduler_slot_map_counts[2];",
-                    "    if (!maps.try_skip_unchanged(&dummy_backend, 0, &src, &dst) || g_async_sets != 1) return 4;",
+                    "    if (!maps.try_skip_unchanged(&dummy_backend, 0, &src, &dst) || g_sync_sets != 2) return 4;",
                     "    if (qwen_app::scheduler_slot_map_counts[2] != reused_before + 1) return 5;",
                     "    maps.verify_completed();",
+                    "    if (qwen_completed_routes_is_active()) return 10;",
                     "    int32_t ids[10]{0,1,2,3,4,5,6,7,8,9};",
                     "    ggml_tensor topk_base{}, topk{}; topk_base.ne[0]=10; topk_base.ne[1]=1;",
                     "    topk.op = GGML_OP_RESHAPE; topk.ne[0]=10; topk.src[0]=&topk_base; topk.name=\"ffn_moe_topk-0 (reshaped)\";",
@@ -632,11 +639,13 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "    __wrap_ggml_backend_synchronize(&dummy_backend);",
                     "    if (g_real_gets != 1 || g_real_syncs != 1 || qwen_app::completed_expert_routes_pending()) return 6;",
                     "    qwen_app::begin_completed_expert_routes();",
+                    "    if (!qwen_completed_routes_is_active()) return 11;",
                     "    __wrap_ggml_backend_tensor_get_async(&dummy_backend, &topk, ids, 0, sizeof(ids));",
                     "    if (!qwen_app::completed_expert_routes_pending()) return 7;",
                     "    __wrap_ggml_backend_synchronize(&dummy_backend);",
                     "    if (qwen_app::completed_expert_routes_pending()) return 8;",
                     "    qwen_app::quarantine_completed_expert_routes();",
+                    "    if (qwen_completed_routes_is_active()) return 12;",
                     "    __wrap_ggml_backend_tensor_get_async(&dummy_backend, &topk, ids, 0, sizeof(ids));",
                     "    if (g_real_gets != 3) return 9;",
                     "    return 0;",
@@ -1315,6 +1324,232 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     f"-I{ROOT / 'native/app'}",
                     str(probe_cpp),
                     str(ROOT / "native/app/ps5_compute_shader_provider.cpp"),
+                    "-o",
+                    str(probe_exe),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_uma_stream_read_and_single_split_router_transforms_and_contracts(self) -> None:
+        base_txt = "alpha\nbeta\ngamma\ndelta\n"
+        patch_txt = NL.join([
+            "--- a/sample.txt",
+            "+++ b/sample.txt",
+            "@@ -1,4 +1,5 @@",
+            "+header",
+            " alpha",
+            "-beta",
+            "+beta_mod",
+            " gamma",
+            " delta",
+        ]) + "\n"
+        self.assertEqual(builder.apply_unified_patch(base_txt, patch_txt), "header\nalpha\nbeta_mod\ngamma\ndelta\n")
+        with self.assertRaises(ValueError):
+            builder.apply_unified_patch("wrong\nbeta\ngamma\ndelta\n", patch_txt)
+
+        synth_cache = NL.join([
+            '#include "direct_gpu_bundle_io.inc"',
+            "void copy() {",
+            "        ids.resize(ggml_nelements(sel));",
+            "        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));",
+            "        ggml_backend_synchronize(backend);",
+            "}",
+        ])
+        out_cache = builder.transform_cache_zero_submit_moe_sync(synth_cache)
+        self.assertIn("if (!qwen_completed_routes_is_active()) {", out_cache)
+        self.assertIn("ggml_backend_tensor_get(sel, ids.data(), 0, ggml_nbytes(sel));", out_cache)
+        self.assertIn("qwen_reset_vk_serialized_flops_cap();", out_cache)
+        with self.assertRaises(ValueError):
+            builder.transform_cache_zero_submit_moe_sync(synth_cache.replace("ids.resize", "broken.resize"))
+
+        synth_vk_buf = NL.join([
+            '#include "ggml-vulkan-common.h"',
+            "void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {",
+            '    VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");',
+            "    fallback_staging();",
+            "}",
+        ])
+        out_vk_buf = builder.transform_vk_buffers_uma_stream_read(synth_vk_buf)
+        self.assertIn('#include "uma_stream_read.h"', out_vk_buf)
+        self.assertIn("qwen_wc_stream_copy_span(", out_vk_buf)
+        self.assertIn("qwen_reset_vk_serialized_flops_cap()", out_vk_buf)
+        with self.assertRaises(ValueError):
+            builder.transform_vk_buffers_uma_stream_read(synth_vk_buf.replace("ggml_vk_buffer_read_2d(", "missing("))
+
+        synth_graph = NL.join([
+            "// dedup helpers",
+            "void build_ffn() {",
+            "    if(n_expert==512&&n_tokens<=2&&qwen_app_route_is_decode()&&qwen_app::routing_policy(qwen_app_route_mode()).cache_rank){",
+            "        selection_probs=ggml_map_custom1(ctx0,selection_probs,qwen_app_route_rank,1,reinterpret_cast<void*>(std::uintptr_t(il)));",
+            '        cb(selection_probs,"qwen_cache_rank",il);',
+            "    }",
+            "}",
+        ])
+        out_graph = builder.transform_graph_single_split_decode_router(synth_graph)
+        self.assertIn("if (qwen_app_route_event_is_latched()) {", out_graph)
+        self.assertIn("ggml_view_2d(ctx0, selection_probs, selection_probs->ne[0], selection_probs->ne[1], selection_probs->nb[1], 0)", out_graph)
+        self.assertIn("qwen_m2b_note_fused_router_layer();", out_graph)
+        with self.assertRaises(ValueError):
+            builder.transform_graph_single_split_decode_router(synth_graph.replace("qwen_cache_rank", "missing_rank"))
+
+        vk_cc = builder.build_vk_buffers_compile_command(
+            [
+                "clang++.exe",
+                "--target=x86_64-sie-ps5",
+                "-IC:/old/PS5-Qwen-Flash-Next/native/app",
+                "-I",
+                "D:/old/predictive-model-io-3201/source",
+                "-I",
+                "D:/old/resident-refill-GPU-upload-3990",
+                "-c",
+                "old_vk.cpp",
+                "-o",
+                "old_vk.o",
+            ],
+            Path("D:/out/vk.cpp"),
+            Path("D:/out/vk.o"),
+            Path("D:/repo/native/app"),
+            Path("D:/out/api_headers"),
+            Path("D:/out"),
+        )
+        self.assertIn("-mavx2", vk_cc)
+        self.assertFalse(any("predictive-model-io-" in a or "resident-refill-GPU-upload-" in a for a in vk_cc))
+
+        lg_cc = builder.build_llama_graph_compile_command(
+            [
+                "clang++.exe",
+                "--target=x86_64-sie-ps5",
+                "-I",
+                "C:/old/PS5-Qwen-Flash-Next/native/app",
+                "-c",
+                "old_graph.cpp",
+                "-o",
+                "old_graph.o",
+            ],
+            Path("D:/out/graph.cpp"),
+            Path("D:/out/graph.o"),
+            Path("D:/repo/native/app"),
+            Path("D:/out/api_headers"),
+        )
+        self.assertIn(str(Path("D:/out/graph.o")), lg_cc)
+
+        ld = builder.build_link_command(
+            [
+                "ld.lld.exe",
+                "--wrap=llama_process",
+                "D:/old/P1-bd9fc70fe0a593d5-entry.o",
+                "D:/old/c740a85da42629f1-vulkan-completed-upload.o",
+                "D:/old/e8152b929e539b9c-graph.o",
+                "-o",
+                "D:/old/pie.elf",
+            ],
+            Path("D:/out/entry.o"),
+            Path("D:/out/pie.elf"),
+            {},
+            vk_buffers_obj=Path("D:/out/qwen_api_vulkan_buffers.o"),
+            llama_graph_obj=Path("D:/out/qwen_api_graph.o"),
+        )
+        self.assertIn(str(Path("D:/out/qwen_api_vulkan_buffers.o")), ld)
+        self.assertIn(str(Path("D:/out/qwen_api_graph.o")), ld)
+        self.assertIn("--wrap=qwen_app_route_begin", ld)
+        self.assertIn("--wrap=qwen_app_routing_event_begin", ld)
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "ggml.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_I32 = 1 };",
+                    "enum ggml_op { GGML_OP_NONE = 0, GGML_OP_RESHAPE = 1 };",
+                    "using ggml_backend_t = void *;",
+                    "struct ggml_tensor { ggml_type type = GGML_TYPE_I32; ggml_op op = GGML_OP_NONE; int64_t ne[4]{1,1,1,1}; ggml_tensor * src[2]{nullptr,nullptr}; const char * name = \"\"; };",
+                    "inline bool ggml_is_contiguous(const ggml_tensor *) { return true; }",
+                    "inline const char * ggml_get_name(const ggml_tensor * t) { return t->name; }",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "ggml-backend.h").write_text("#pragma once\n#include \"ggml.h\"\n", encoding="utf-8")
+            probe_cpp = tmp_path / "uma_latch_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    '#include "uma_stream_read.h"',
+                    '#include "completed_expert_routes.h"',
+                    '#include "ggml-backend.h"',
+                    "#include <cstring>",
+                    "#include <vector>",
+                    'extern "C" {',
+                    "static unsigned g_route_begins = 0, g_route_events = 0;",
+                    "void __real_ggml_backend_tensor_get_async(ggml_backend_t, const ggml_tensor *, void *, size_t, size_t) {}",
+                    "void __real_ggml_backend_synchronize(ggml_backend_t) {}",
+                    "void __real_qwen_app_route_begin(unsigned) { ++g_route_begins; }",
+                    "void __real_qwen_app_routing_event_begin() { ++g_route_events; }",
+                    "void __wrap_qwen_app_route_begin(unsigned);",
+                    "void __wrap_qwen_app_routing_event_begin();",
+                    "}",
+                    "int main() {",
+                    "    alignas(64) std::uint8_t src_buf[384]{};",
+                    "    for (std::size_t i = 0; i < sizeof(src_buf); ++i) src_buf[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xffu);",
+                    "    // 1. Exhaustive alignment offset [0..31] x span length [1..260] including buffer-end boundary.",
+                    "    for (std::size_t off = 0; off < 32; ++off) {",
+                    "        for (std::size_t len = 1; len <= 260; ++len) {",
+                    "            std::vector<std::uint8_t> dst(len + 16, 0xa5u);",
+                    "            const std::size_t tight_size = off + len;",
+                    "            qwen_wc_stream_copy_span(dst.data() + 3, src_buf, off, len, sizeof(src_buf));",
+                    "            if (std::memcmp(dst.data() + 3, src_buf + off, len) != 0) return 1;",
+                    "            if (dst[2] != 0xa5u || dst[3 + len] != 0xa5u) return 2;",
+                    "            std::fill(dst.begin(), dst.end(), 0x5au);",
+                    "            qwen_wc_stream_copy_span(dst.data(), src_buf, off, len, tight_size);",
+                    "            if (std::memcmp(dst.data(), src_buf + off, len) != 0) return 3;",
+                    "            if (dst[len] != 0x5au) return 4;",
+                    "        }",
+                    "    }",
+                    "    // 2. Unaligned base fallback and out-of-bounds fail-closed no-op.",
+                    "    std::uint8_t out_unaligned[24]{};",
+                    "    qwen_wc_stream_copy_span(out_unaligned, src_buf + 1, 4, 24, 64);",
+                    "    if (std::memcmp(out_unaligned, src_buf + 5, 24) != 0) return 5;",
+                    "    std::memset(out_unaligned, 0x77, sizeof(out_unaligned));",
+                    "    qwen_wc_stream_copy_span(out_unaligned, src_buf, 60, 24, 64);",
+                    "    if (out_unaligned[0] != 0x77u) return 6;",
+                    "    // 3. Route-event latch wrapper state transitions.",
+                    "    if (qwen_app_route_event_is_latched()) return 7;",
+                    "    __wrap_qwen_app_routing_event_begin();",
+                    "    if (!qwen_app_route_event_is_latched() || g_route_events != 1) return 8;",
+                    "    __wrap_qwen_app_route_begin(14);",
+                    "    if (qwen_app_route_event_is_latched() || g_route_begins != 1) return 9;",
+                    "    qwen_m2b_note_fused_router_layer();",
+                    "    qwen_m2b_note_fused_router_layer();",
+                    "    if (qwen_m2b_fused_router_layer_count() != 2) return 10;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "uma_latch_probe.exe"
+            r_cc = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    "-mavx2",
+                    "-DQWEN_TEST_ROUTE_EVENT_LATCH=1",
+                    f"-I{tmp_path}",
+                    f"-I{ROOT / 'native/app'}",
+                    str(probe_cpp),
+                    str(ROOT / "native/app/completed_expert_routes.cpp"),
                     "-o",
                     str(probe_exe),
                 ],

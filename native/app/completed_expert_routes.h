@@ -30,3 +30,8 @@ void compare_completed_expert_route_ranges(std::uint32_t first,std::uint32_t sec
 void quarantine_completed_expert_routes();
 SingleTokenExpertRoutes last_completed_single_token_routes();
 } // namespace qwen_app
+
+extern "C" bool qwen_completed_routes_is_active() noexcept;
+extern "C" bool qwen_app_route_event_is_latched() noexcept;
+extern "C" void qwen_m2b_note_fused_router_layer() noexcept;
+extern "C" std::uint64_t qwen_m2b_fused_router_layer_count() noexcept;

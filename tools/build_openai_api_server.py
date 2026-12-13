@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,8 @@ if str(ROOT / "tools") not in sys.path:
 from driver_inputs import validate_driver
 from driver_table_storage import audit_linked_storage
 from native_driver import overlay_cold_tables_archive
+import resident_independent_scopes
+import resident_upload_copy
 from shader_storage import elf_objects
 
 DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11"
@@ -47,7 +50,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
 def transform_candidate_entry(
     candidate_text: str,
     tail_text: str,
-    arm_name: str = "s1b_ps5_q80_vec_and_matmul_id_active_col_cull",
+    arm_name: str = "m2b2_zero_split_exact_gpu_router",
     profile_cache_id: str = DEFAULT_PROFILE_CACHE_ID,
 ) -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
@@ -72,6 +75,11 @@ def transform_candidate_entry(
         "    std::uint64_t * puts_done,",
         "    char scoped_id_out[33]);",
         'extern "C" __attribute__((weak)) void qwen_ps5_shader_counts(std::uint64_t * counts, std::size_t capacity) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_uma_read_stats(std::uint64_t * out_fast_calls, std::uint64_t * out_fast_bytes, std::uint64_t * out_fallback_calls) noexcept;',
+        'extern "C" __attribute__((weak)) std::uint64_t qwen_m2b_fused_router_layer_count() noexcept;',
+        'extern "C" __attribute__((weak)) std::uint64_t qwen_vk_flops_cap_reset_count() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_reset_vk_serialized_flops_cap() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_post_submit_stats(std::uint64_t * out_stats);',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -336,7 +344,12 @@ def rewrite_vfs_overlay(
             for item in roots
             if isinstance(item, dict)
         }
-        repo_priority_headers = {"scheduler_slot_maps.h", "vk_prefill_pipeline.h"}
+        repo_priority_headers = {
+            "completed_expert_routes.h",
+            "scheduler_slot_maps.h",
+            "uma_stream_read.h",
+            "vk_prefill_pipeline.h",
+        }
         for i, item in enumerate(roots):
             if isinstance(item, dict) and isinstance(item.get("name"), str):
                 base = item["name"].replace("\\", "/").rsplit("/", 1)[-1]
@@ -419,6 +432,8 @@ def build_link_command(
     model_graph_obj: Path | None = None,
     driver_archive: Path | None = None,
     ps5_shader_objects: tuple[Path, Path] | None = None,
+    vk_buffers_obj: Path | None = None,
+    llama_graph_obj: Path | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
     ld: list[str] = []
@@ -463,12 +478,22 @@ def build_link_command(
         if driver_archive is not None and ("b427b2134d4e447a-libvulkan-cold-tables.a" in arg or "b427b2134d4e447a-libvulkan-cold-tables.a" in resolved):
             ld.append(str(driver_archive))
             continue
+        if vk_buffers_obj is not None and ("c740a85da42629f1-vulkan-completed-upload.o" in arg or "c740a85da42629f1-vulkan-completed-upload.o" in resolved):
+            ld.append(str(vk_buffers_obj))
+            continue
+        if llama_graph_obj is not None and ("e8152b929e539b9c-graph.o" in arg or "e8152b929e539b9c-graph.o" in resolved):
+            ld.append(str(llama_graph_obj))
+            continue
         ld.append(resolved)
     if "--wrap=llama_process" not in ld:
         raise ValueError("--wrap=llama_process must remain enabled for multi-token prefill logit cropping")
     for wrap_flag in ("--wrap=open", "--wrap=close", "--wrap=pread"):
         if wrap_flag not in ld:
             ld.insert(1, wrap_flag)
+    if llama_graph_obj is not None:
+        for wrap_flag in ("--wrap=qwen_app_route_begin", "--wrap=qwen_app_routing_event_begin"):
+            if wrap_flag not in ld:
+                ld.insert(1, wrap_flag)
     if ps5_shader_objects is not None:
         if "--wrap=qwen_app_prepare_shader_code" not in ld:
             ld.insert(1, "--wrap=qwen_app_prepare_shader_code")
@@ -918,6 +943,352 @@ def transform_cache_direct_bundle_io(cache_text: str) -> str:
     return _require_replace(out, old_bundle_loop, new_bundle_loop, "cache_direct_bundle_io_loop")
 
 
+def transform_cache_zero_submit_moe_sync(cache_text: str) -> str:
+    """Read synchronized MoE top-k IDs via zero-submit ggml_backend_tensor_get and reset serialized FLOPs cap."""
+    out = _require_replace(
+        cache_text,
+        '#include "direct_gpu_bundle_io.inc"',
+        "\n".join([
+            '#include "direct_gpu_bundle_io.inc"',
+            'extern "C" bool qwen_completed_routes_is_active() noexcept;',
+            'extern "C" void qwen_reset_vk_serialized_flops_cap() noexcept;',
+        ]),
+        "cache_zero_submit_moe_sync_decls",
+    )
+    old_sel_get = "\n".join([
+        "        ids.resize(ggml_nelements(sel));",
+        "        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));",
+        "        ggml_backend_synchronize(backend);",
+    ])
+    new_sel_get = "\n".join([
+        "        ids.resize(ggml_nelements(sel));",
+        "        if (!qwen_completed_routes_is_active()) {",
+        "            ggml_backend_synchronize(backend);",
+        "            ggml_backend_tensor_get(sel, ids.data(), 0, ggml_nbytes(sel));",
+        "            qwen_reset_vk_serialized_flops_cap();",
+        "        } else {",
+        "            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));",
+        "            ggml_backend_synchronize(backend);",
+        "        }",
+    ])
+    return _require_replace(out, old_sel_get, new_sel_get, "cache_zero_submit_sel_get")
+
+
+def apply_unified_patch(base_text: str, patch_text: str) -> str:
+    """Apply a single-file unified diff deterministically, failing closed on any context mismatch."""
+    src_lines = base_text.replace("\r\n", "\n").splitlines(keepends=True)
+    patch_lines = patch_text.replace("\r\n", "\n").splitlines(keepends=True)
+    out: list[str] = []
+    src_idx = 0
+    i = 0
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    seen_hunk = False
+    while i < len(patch_lines):
+        line = patch_lines[i]
+        if line.startswith(("--- ", "+++ ")):
+            i += 1
+            continue
+        m = hunk_re.match(line)
+        if not m:
+            raise ValueError(f"Unexpected line outside hunk in unified patch: {line!r}")
+        seen_hunk = True
+        orig_start = int(m.group(1))
+        orig_count = int(m.group(2)) if m.group(2) is not None else 1
+        target_idx = max(0, orig_start - 1) if orig_count > 0 else orig_start
+        if target_idx < src_idx or target_idx > len(src_lines):
+            raise ValueError(f"Invalid hunk start {orig_start} at source index {src_idx}")
+        out.extend(src_lines[src_idx:target_idx])
+        src_idx = target_idx
+        i += 1
+        consumed_orig = 0
+        while i < len(patch_lines) and not patch_lines[i].startswith("@@ "):
+            hl = patch_lines[i]
+            if hl.startswith("\\ No newline at end of file"):
+                if out and out[-1].endswith("\n"):
+                    out[-1] = out[-1][:-1]
+                i += 1
+                continue
+            prefix = hl[0]
+            body = hl[1:]
+            if not body.endswith("\n"):
+                body += "\n"
+            if prefix == " ":
+                if src_idx >= len(src_lines) or src_lines[src_idx] != body:
+                    raise ValueError(f"Patch context mismatch at line {src_idx + 1}: expected {body!r}")
+                out.append(src_lines[src_idx])
+                src_idx += 1
+                consumed_orig += 1
+            elif prefix == "-":
+                if src_idx >= len(src_lines) or src_lines[src_idx] != body:
+                    raise ValueError(f"Patch removal mismatch at line {src_idx + 1}: expected {body!r}")
+                src_idx += 1
+                consumed_orig += 1
+            elif prefix == "+":
+                out.append(body)
+            else:
+                raise ValueError(f"Unsupported unified diff prefix {prefix!r}")
+            i += 1
+        if consumed_orig != orig_count:
+            raise ValueError(f"Hunk line count mismatch: expected {orig_count}, consumed {consumed_orig}")
+    if not seen_hunk:
+        raise ValueError("Unified patch contained zero hunks")
+    out.extend(src_lines[src_idx:])
+    return "".join(out)
+
+
+def reconstruct_completed_upload_vk_buffers_source(
+    llama_src_dir: Path,
+    patch_path: Path,
+    expected_sha256: str,
+) -> str:
+    """Reconstruct and SHA-256-verify the completed-upload ggml-vulkan-buffers.cpp base source."""
+    upstream_src = (llama_src_dir / "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp").read_text(encoding="utf-8")
+    patched = apply_unified_patch(upstream_src, patch_path.read_text(encoding="utf-8"))
+    completed_src = resident_independent_scopes.release_completed_upload_source(
+        resident_upload_copy.generate(patched)
+    )
+    actual_sha = hashlib.sha256(completed_src.encode("utf-8")).hexdigest()
+    if actual_sha != expected_sha256:
+        raise RuntimeError(
+            f"Reconstructed ggml-vulkan-buffers.cpp SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
+        )
+    return completed_src
+
+
+def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
+    """Add idle-GPU UMA non-temporal AVX2 VMOVNTDQA direct buffer read fast-path and serialized FLOPs cap reset."""
+    helper_block = "\n".join([
+        '#include "uma_stream_read.h"',
+        "",
+        "static std::atomic<ggml_backend_vk_context *> g_qwen_registered_vk_ctx{nullptr};",
+        "static std::atomic<uint64_t> g_qwen_uma_read_fast_calls{0};",
+        "static std::atomic<uint64_t> g_qwen_uma_read_fast_bytes{0};",
+        "static std::atomic<uint64_t> g_qwen_uma_read_fallback_calls{0};",
+        "static std::atomic<uint64_t> g_qwen_flops_cap_resets{0};",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_register_vk_backend_for_uma_read(ggml_backend_t backend) noexcept {',
+        "    if (!backend) return;",
+        "    const char * nm = ggml_backend_name(backend);",
+        '    if (nm && strncmp(nm, "Vulkan", 6) == 0) {',
+        "        g_qwen_registered_vk_ctx.store(static_cast<ggml_backend_vk_context *>(backend->context), std::memory_order_release);",
+        "    }",
+        "}",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_reset_vk_serialized_flops_cap() noexcept {',
+        "    ggml_backend_vk_context * vk_ctx = g_qwen_registered_vk_ctx.load(std::memory_order_acquire);",
+        "    if (vk_ctx != nullptr && vk_ctx->device && vk_ctx->device->serialize_submissions) {",
+        "        if (vk_ctx->last_total_flops != 0) {",
+        "            vk_ctx->last_total_flops = 0;",
+        "            g_qwen_flops_cap_resets.fetch_add(1, std::memory_order_relaxed);",
+        "        }",
+        "    }",
+        "}",
+        "",
+        'extern "C" __attribute__((visibility("default"))) uint64_t qwen_vk_flops_cap_reset_count() noexcept {',
+        "    return g_qwen_flops_cap_resets.load(std::memory_order_relaxed);",
+        "}",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_uma_read_stats(',
+        "    uint64_t * out_fast_calls,",
+        "    uint64_t * out_fast_bytes,",
+        "    uint64_t * out_fallback_calls) noexcept",
+        "{",
+        "    if (out_fast_calls) *out_fast_calls = g_qwen_uma_read_fast_calls.load(std::memory_order_relaxed);",
+        "    if (out_fast_bytes) *out_fast_bytes = g_qwen_uma_read_fast_bytes.load(std::memory_order_relaxed);",
+        "    if (out_fallback_calls) *out_fallback_calls = g_qwen_uma_read_fallback_calls.load(std::memory_order_relaxed);",
+        "}",
+    ])
+    out = _require_replace(
+        vk_buffers_text,
+        '#include "ggml-vulkan-common.h"\n',
+        '#include "ggml-vulkan-common.h"\n' + helper_block + "\n",
+        "vk_buffers_uma_helpers",
+    )
+    old_read = "\n".join([
+        "void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {",
+        '    VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");',
+    ])
+    new_read = "\n".join([
+        "void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {",
+        '    VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");',
+        "",
+        "    const bool resident_load_active = (&qwen_app_resident_GPU_load_copy && qwen_app_resident_GPU_load_copy());",
+        "    if (!resident_load_active &&",
+        "        src && src->device && src->device->uma && src->ptr != nullptr && dst != nullptr &&",
+        "        width > 0 && height > 0 && width <= (1u << 20) / height &&",
+        "        ((src->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==",
+        "         (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)))",
+        "    {",
+        "        std::lock_guard<std::recursive_mutex> guard(src->device->mutex);",
+        "        ggml_backend_vk_context * vk_ctx = g_qwen_registered_vk_ctx.load(std::memory_order_acquire);",
+        "        if (vk_ctx != nullptr && vk_ctx->device == src->device &&",
+        "            offset <= src->size &&",
+        "            (height - 1u) <= (src->size - offset) / std::max<size_t>(spitch, 1u) &&",
+        "            offset + (height - 1u) * spitch + width <= src->size)",
+        "        {",
+        "            const bool transfer_idle = !src->device->async_use_transfer_queue ||",
+        "                                       (vk_ctx->transfer_semaphore_last_submitted == vk_ctx->transfer_semaphore.value);",
+        "            const bool gpu_idle = vk_ctx->compute_ctx.expired() &&",
+        "                                  vk_ctx->transfer_ctx.expired() &&",
+        "                                  !vk_ctx->submit_pending &&",
+        "                                  !vk_ctx->almost_ready_fence_pending &&",
+        "                                  transfer_idle &&",
+        "                                  vk_ctx->compute_cmd_pool.buffers_in_use() == 0 &&",
+        "                                  vk_ctx->transfer_cmd_pool.buffers_in_use() == 0 &&",
+        "                                  src->device->compute_queue->cmd_pool.buffers_in_use() == 0 &&",
+        "                                  src->device->transfer_queue->cmd_pool.buffers_in_use() == 0;",
+        "            if (gpu_idle) {",
+        "                const bool host_cached = static_cast<bool>(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCached);",
+        "                const uint8_t * base = static_cast<const uint8_t *>(src->ptr);",
+        "                if (host_cached) {",
+        "                    if (width == spitch && width == dpitch) {",
+        "                        memcpy(dst, base + offset, width * height);",
+        "                    } else {",
+        "                        for (size_t i = 0; i < height; ++i) {",
+        "                            memcpy(static_cast<uint8_t *>(dst) + i * dpitch, base + offset + i * spitch, width);",
+        "                        }",
+        "                    }",
+        "                } else {",
+        "                    _mm_mfence();",
+        "                    if (width == spitch && width == dpitch) {",
+        "                        qwen_wc_stream_copy_span(static_cast<uint8_t *>(dst), base, offset, width * height, src->size);",
+        "                    } else {",
+        "                        for (size_t i = 0; i < height; ++i) {",
+        "                            qwen_wc_stream_copy_span(static_cast<uint8_t *>(dst) + i * dpitch, base, offset + i * spitch, width, src->size);",
+        "                        }",
+        "                    }",
+        "                    _mm_sfence();",
+        "                }",
+        "                if (src->device->serialize_submissions && vk_ctx->last_total_flops != 0) {",
+        "                    vk_ctx->last_total_flops = 0;",
+        "                    g_qwen_flops_cap_resets.fetch_add(1, std::memory_order_relaxed);",
+        "                }",
+        "                g_qwen_uma_read_fast_calls.fetch_add(1, std::memory_order_relaxed);",
+        "                g_qwen_uma_read_fast_bytes.fetch_add(width * height, std::memory_order_relaxed);",
+        "                return;",
+        "            }",
+        "        }",
+        "    }",
+        "    g_qwen_uma_read_fallback_calls.fetch_add(1, std::memory_order_relaxed);",
+    ])
+    return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath")
+
+
+def build_vk_buffers_compile_command(
+    orig_command: list[str],
+    vk_buffers_cpp: Path,
+    vk_buffers_obj: Path,
+    app_include_dir: Path,
+    api_overlay_dir: Path,
+    shader_stub_dir: Path,
+) -> list[str]:
+    """Construct the PS5 clang++ compile command for the UMA-streaming ggml-vulkan-buffers object."""
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg == "-c":
+            cc.extend(["-c", str(vk_buffers_cpp)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(vk_buffers_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.endswith("/PS5-Qwen-Flash-Next/native/app"):
+            arg = f"-I{app_include_dir}" if norm.startswith("-I") else str(app_include_dir)
+            cc.append(arg)
+            continue
+        if "predictive-model-io-" in norm or "resident-refill-GPU-upload-" in norm:
+            if cc and cc[-1] == "-I":
+                cc.pop()
+            continue
+        cc.append(arg)
+    cc.extend([
+        "-mavx2",
+        "-Wno-missing-prototypes",
+        "-Wno-missing-declarations",
+        "-I",
+        str(api_overlay_dir),
+        "-I",
+        str(shader_stub_dir),
+    ])
+    return cc
+
+
+def transform_graph_single_split_decode_router(graph_text: str) -> str:
+    """Elide unlatched identity CPU qwen_cache_rank splits via zero-cost ggml_view_2d while preserving 0-ULP GPU router ops."""
+    ext_decls = "\n".join([
+        'extern "C" bool qwen_app_route_event_is_latched() noexcept;',
+        'extern "C" void qwen_m2b_note_fused_router_layer() noexcept;',
+        "",
+        "// dedup helpers",
+    ])
+    out = _require_replace(graph_text, "// dedup helpers", ext_decls, "graph_route_latch_decls")
+    old_rank = "\n".join([
+        "    if(n_expert==512&&n_tokens<=2&&qwen_app_route_is_decode()&&qwen_app::routing_policy(qwen_app_route_mode()).cache_rank){",
+        "        selection_probs=ggml_map_custom1(ctx0,selection_probs,qwen_app_route_rank,1,reinterpret_cast<void*>(std::uintptr_t(il)));",
+        '        cb(selection_probs,"qwen_cache_rank",il);',
+        "    }",
+    ])
+    new_rank = "\n".join([
+        "    if(n_expert==512&&n_tokens<=2&&qwen_app_route_is_decode()&&qwen_app::routing_policy(qwen_app_route_mode()).cache_rank){",
+        "        if (qwen_app_route_event_is_latched()) {",
+        "            selection_probs=ggml_map_custom1(ctx0,selection_probs,qwen_app_route_rank,1,reinterpret_cast<void*>(std::uintptr_t(il)));",
+        '            cb(selection_probs,"qwen_cache_rank",il);',
+        "        } else {",
+        "            selection_probs = ggml_view_2d(ctx0, selection_probs, selection_probs->ne[0], selection_probs->ne[1], selection_probs->nb[1], 0);",
+        '            cb(selection_probs, "qwen_cache_rank", il);',
+        "            qwen_m2b_note_fused_router_layer();",
+        "        }",
+        "    }",
+    ])
+    return _require_replace(out, old_rank, new_rank, "graph_single_split_decode_router")
+
+
+def build_llama_graph_compile_command(
+    orig_command: list[str],
+    graph_cpp: Path,
+    graph_obj: Path,
+    app_include_dir: Path,
+    api_overlay_dir: Path,
+) -> list[str]:
+    """Construct the PS5 clang++ compile command for the single-split decode router llama-graph object."""
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg == "-c":
+            cc.extend(["-c", str(graph_cpp)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(graph_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.endswith("/PS5-Qwen-Flash-Next/native/app"):
+            arg = f"-I{app_include_dir}" if norm.startswith("-I") else str(app_include_dir)
+        cc.append(arg)
+    cc[1:1] = ["-I", str(api_overlay_dir), "-I", str(app_include_dir)]
+    return cc
+
+
 def transform_model_graph_ple_fusion(post_trunk_text: str) -> str:
     """Pre-transpose/pre-cast immutable PLE conv1d tap weights to F32 and fuse 1-token adjacent ple_key+ple_value matvecs."""
     out = _require_replace(
@@ -1198,10 +1569,11 @@ def main() -> None:
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
+    parser.add_argument("--graph-provenance", type=Path, default=None, help="Selected llama-graph provenance directory (defaults to <provenance>/../../performance-20261102/G1-current-graph-64020)")
     parser.add_argument("--driver-root", type=Path, default=None, help="Optional pinned PS5-Vulkan-Inference checkout root")
     parser.add_argument("--driver-manifest", type=Path, default=None, help="Optional build_profile.py manifest.private.json for selected driver overlay")
     parser.add_argument("--driver-archive", type=Path, default=None, help="Optional pre-overlaid libvulkan-cold-tables.selected.a archive")
-    parser.add_argument("--arm", default="s1b_ps5_q80_vec_and_matmul_id_active_col_cull", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--arm", default="m2b2_zero_split_exact_gpu_router", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -1238,11 +1610,13 @@ def main() -> None:
     api_overlay = out_dir / "api_headers"
     api_overlay.mkdir(parents=True, exist_ok=True)
     for header_name in (
+        "completed_expert_routes.h",
         "openai_server.h",
         "qwen_api_optim.h",
         "llama_engine.h",
         "model_identity_namespace.h",
         "scheduler_slot_maps.h",
+        "uma_stream_read.h",
         "vk_prefill_pipeline.h",
         "direct_gpu_bundle_io.h",
         "direct_gpu_bundle_io.inc",
@@ -1299,8 +1673,10 @@ def main() -> None:
     cache_vfs_out.write_text(json.dumps(cache_vfs_rewritten, indent=2) + "\n", encoding="utf-8")
     cache_cpp_out = out_dir / "qwen_api_cache.private.cpp"
     cache_cpp_out.write_text(
-        transform_cache_direct_bundle_io(
-            transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+        transform_cache_zero_submit_moe_sync(
+            transform_cache_direct_bundle_io(
+                transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+            )
         ),
         encoding="utf-8",
         newline="\n",
@@ -1360,6 +1736,72 @@ def main() -> None:
     ps5_shader_objs = build_ps5_compute_shader_objects(
         workspace, llama_src, app_inc, shader_loc_path, out_dir, env
     )
+
+    vk_override = next(
+        x for x in orig_link_rec["bounded_model_source_overrides"]["objects"]
+        if x.get("source") == "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp"
+    )
+    vk_buf_base = reconstruct_completed_upload_vk_buffers_source(
+        llama_src,
+        ROOT / "patches/native-model-io/0003-ggml-vulkan-buffers.patch",
+        vk_override["actual_source"]["sha256"],
+    )
+    vk_buffers_cpp_out = out_dir / "qwen_api_vulkan_buffers.private.cpp"
+    vk_buffers_cpp_out.write_text(
+        transform_vk_buffers_uma_stream_read(vk_buf_base),
+        encoding="utf-8",
+        newline="\n",
+    )
+    (out_dir / "ggml-vulkan-shaders.hpp").write_text("#pragma once\n", encoding="utf-8", newline="\n")
+    vk_buffers_obj = out_dir / "qwen_api_vulkan_buffers.o"
+    cc_vk_buf = build_vk_buffers_compile_command(
+        vk_override["command"], vk_buffers_cpp_out, vk_buffers_obj, app_inc, api_overlay, out_dir
+    )
+    res_vk_buf = subprocess.run(
+        cc_vk_buf, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+    )
+    if res_vk_buf.returncode != 0:
+        raise RuntimeError(f"Vulkan buffers compile failed ({res_vk_buf.returncode}):\n{res_vk_buf.stderr[-4000:]}")
+    orig_vk_buf_path = Path(
+        next(v for k, v in remap.items() if "c740a85da42629f1-vulkan-completed-upload.o" in v or "c740a85da42629f1-vulkan-completed-upload.o" in k)
+    )
+    miss_vk_buf = _defined_external_symbols(nm_exe, orig_vk_buf_path, env) - _defined_external_symbols(nm_exe, vk_buffers_obj, env)
+    if miss_vk_buf:
+        raise RuntimeError(f"Vulkan buffers object missing required symbols: {sorted(miss_vk_buf)}")
+
+    graph_prov = (
+        args.graph_provenance.resolve()
+        if args.graph_provenance
+        else (prov.parent.parent / "performance-20261102/G1-current-graph-64020").resolve()
+    )
+    graph_rec = json.loads((graph_prov / "result.private.json").read_text(encoding="utf-8"))
+    graph_src_bytes = (graph_prov / "graph.private.cpp").read_bytes()
+    graph_src_sha = hashlib.sha256(graph_src_bytes).hexdigest()
+    if graph_src_sha != graph_rec["source"]["sha256"]:
+        raise RuntimeError(
+            f"Retained llama-graph source SHA-256 mismatch: expected {graph_rec['source']['sha256']}, got {graph_src_sha}"
+        )
+    llama_graph_cpp_out = out_dir / "qwen_api_llama_graph.private.cpp"
+    llama_graph_cpp_out.write_text(
+        transform_graph_single_split_decode_router(graph_src_bytes.decode("utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    llama_graph_obj = out_dir / "qwen_api_graph.o"
+    cc_lg = build_llama_graph_compile_command(
+        graph_rec["command"], llama_graph_cpp_out, llama_graph_obj, app_inc, api_overlay
+    )
+    res_lg = subprocess.run(
+        cc_lg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+    )
+    if res_lg.returncode != 0:
+        raise RuntimeError(f"Llama graph compile failed ({res_lg.returncode}):\n{res_lg.stderr[-4000:]}")
+    orig_lg_path = Path(
+        next(v for k, v in remap.items() if "e8152b929e539b9c-graph.o" in v or "e8152b929e539b9c-graph.o" in k)
+    )
+    miss_lg = _defined_external_symbols(nm_exe, orig_lg_path, env) - _defined_external_symbols(nm_exe, llama_graph_obj, env)
+    if miss_lg:
+        raise RuntimeError(f"Llama graph object missing required symbols: {sorted(miss_lg)}")
 
     driver_archive_override: Path | None = None
     changed_driver_members: list[str] = []
@@ -1427,6 +1869,8 @@ def main() -> None:
         model_graph_obj=model_graph_obj,
         driver_archive=driver_archive_override,
         ps5_shader_objects=ps5_shader_objs,
+        vk_buffers_obj=vk_buffers_obj,
+        llama_graph_obj=llama_graph_obj,
     )
     res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_ld.returncode != 0:
