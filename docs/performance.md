@@ -2,13 +2,14 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`d3b2_d2_radv_compute_gl2_and_shader_cache`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
 `n4b_ple_precast_and_joined_kv_fusion` + `d1b_radv_mid_split_gl2_retention` +
 `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` +
-`d2_profile_isolated_persistent_shader_cache`). Results come from bounded native validation and
+`d2_profile_isolated_persistent_shader_cache` +
+`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -163,7 +164,9 @@ and PLE fusion) extensions:
 | `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` | **17 / 17** | 17.354 / 21.179 tok/s | 17,947.7 ms / 15.188 tok/s | 25.83 tok/s / 50,394.6 MB | 14.815 / 16.335 tok/s | 119,476.8 ms | Adopted (Phase D3B2) |
 | `d3c_radv_dedup_compute_l2_prefetch` | 17 / 17 | 17.285 / 21.097 tok/s | 17,981.0 ms / 15.038 tok/s | 25.86 tok/s / 50,394.6 MB | 14.790 / 16.289 tok/s | 119,668.4 ms | Rejected (neutral) |
 | `d3b2_d2_cold_populate_shader_cache` (first populate) | **17 / 17** | 17.374 / 21.200 tok/s | 17,929.0 ms / 15.171 tok/s | 25.89 tok/s / 50,394.6 MB | 14.786 / 16.327 tok/s | 119,646.3 ms | Cold-populate pass |
-| `d3b2_d2_radv_compute_gl2_and_shader_cache` (warm cache) | **17 / 17** | **17.542 / 21.202 tok/s** | **17,910.2 ms** / **15.159 tok/s** | **25.77 tok/s** / 50,394.6 MB | **14.823 / 16.328 tok/s** | **118,421.4 ms** | **Adopted (Combined D1B+D3B2+D2)** |
+| `d3b2_d2_radv_compute_gl2_and_shader_cache` (warm cache) | **17 / 17** | 17.542 / 21.202 tok/s | 17,910.2 ms / 15.159 tok/s | 25.77 tok/s / 50,394.6 MB | 14.823 / 16.328 tok/s | 118,421.4 ms | Adopted (Combined D1B+D3B2+D2) |
+| `s1a_ps5_wave64_moe_q2k_q20_vec_shaders` (warm cache) | 17 / 17 | 17.521 / 21.191 tok/s | 17,953.5 ms / 15.188 tok/s | 25.75 tok/s / 50,394.6 MB | 14.812 / 16.331 tok/s | 118,499.6 ms | Rejected (neutral; DRAM-bound) |
+| `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` (warm cache) | **17 / 17** | **17.537 / 21.239 tok/s** | **17,662.0 ms** / **15.161 tok/s** | **26.19 tok/s** / 50,394.6 MB | **14.858 / 16.308 tok/s** | **117,302.7 ms** | **Adopted (Stage S1B)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -368,7 +371,28 @@ and warm-restart runs, achieved **157 / 157 (100%)** warm pipeline cache hits
 follow-up prefill **17,910.2 ms**, mean **15.159 tok/s**; `LP2` **25.77 tok/s**;
 `LP3`/`LP4` recovery **14.823 / 16.328 tok/s**), and reduced full 17-request
 suite total to **118,421.4 ms** (**-4,285.0 ms** vs `n4b`, **-64,747.6 ms /
--35.35%** vs `0_baseline`).
+-35.35%** vs `0_baseline`). Building on `d3b2_d2`, Stage S1 evaluated two PS5
+`gfx1013` Vulkan compute shader refinements via lease-verified SPIR-V
+replacements (`--wrap=qwen_app_prepare_shader_code`, warmed into `radv-shader-cache`
+with **157 / 157** warm pipeline hits): `s1a_ps5_wave64_moe_q2k_q20_vec_shaders`
+replaced 1-token MoE `mul_mat_vec_id_q2_k_f32` (0-LDS register-scale unpacking)
+and `mul_mat_vec_id_q2_0_f32` (uniform Wave64 loop + 16-bit packed `qs` loads),
+preserving **17 / 17** parity (`id_q2_k_f32 = 1`, `id_q2_0_f32 = 1`) but
+measuring neutral (**118,499.6 ms**, `+78.2 ms / +0.066%`) because all 144
+1-token MoE decode dispatches stream 443.5 MB total (~1.27 ms/tok on PS5 GDDR6)
+and are DRAM-bandwidth bound; whereas **`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`**
+(`native/app/ps5_q8_0_vec.comp`, `native/app/ps5_compute_shader_provider.cpp`,
+`transform_mul_mm_active_col_cull` in `tools/build_openai_api_server.py`) added
+active-warp (`warp_c * WN + tiwc * TN < _ne1`) and active-column (`... + wsic *
+WSUBN + cc < _ne1`) culling to the non-`COOPMAT` `MUL_MAT_ID` `buf_a`/`buf_b`
+LDS + `dot_product_v2` loop of `mul_mm.comp` (`matmul_id_quant_f32_f16acc`) plus
+uniform-Wave64 `Q8_0` `mul_mat_vec` (`mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem`),
+preserving **17 / 17** exact greedy parity, accelerating all 15 non-zero prefill
+requests (`LP2` 761-token prefill **29,534.7 -> 29,053.5 ms / 26.19 tok/s**,
+`-481.2 ms`; Cohort B follow-up prefill **17,910.2 -> 17,662.0 ms**, `-248.2 ms`;
+`R3` **10,387.9 -> 10,229.9 ms**; `R4` exact decode **24.747 tok/s**), and
+cutting 17-case suite total by **-1,118.7 ms** to **117,302.7 ms**
+(**-65,866.3 ms / -35.96%** vs `0_baseline`).
 
 ## New results
 

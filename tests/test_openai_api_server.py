@@ -81,10 +81,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "d3b2_d2_radv_compute_gl2_and_shader_cache"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "s1b_ps5_q80_vec_and_matmul_id_active_col_cull"', out_default)
         self.assertIn('"RADV_PS5_PROFILE_CACHE_ID"', out_default)
         self.assertIn('"MESA_DISK_CACHE_DATABASE_EXCLUSIVE"', out_default)
         self.assertIn('"shader_cache"', out_default)
+        self.assertIn('"ps5_compute_shaders"', out_default)
         self.assertIn('"startup_timings"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
@@ -1138,6 +1139,185 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             probe_exe = tmp_path / "ple_fusion_probe.exe"
             r_cc = subprocess.run(
                 [clangxx, "-std=c++20", f"-I{ROOT / 'native/app'}", str(probe_cpp), "-o", str(probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_ps5_compute_shader_cull_transform_and_provider_contracts(self) -> None:
+        specs = builder.make_ps5_compute_shader_specs()
+        self.assertEqual(len(specs), 13)
+        names = [row[0] for row in specs]
+        self.assertEqual(names[2], "matmul_id_quant_f32_f16acc")
+        self.assertEqual(names[10], "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem")
+        self.assertTrue((ROOT / "native/app/ps5_q8_0_vec.comp").is_file())
+
+        synthetic_mm = NL.join([
+            "#ifdef COOPMAT",
+            "#else",
+            "        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {",
+            "            // Load from shared into cache",
+            "            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {",
+            "                [[unroll]] for (uint j = 0; j < TM; j++) {",
+            "                #if defined(DATA_A_F32) || defined(DATA_A_F16)",
+            "                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];",
+            "                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];",
+            "                #else",
+            "                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];",
+            "                #endif",
+            "                }",
+            "            }",
+            "",
+            "            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {",
+            "                [[unroll]] for (uint cc = 0; cc < TN; cc++) {",
+            "                #if defined(DATA_A_F32) || defined(DATA_A_F16)",
+            "                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];",
+            "                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];",
+            "                #else",
+            "                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];",
+            "                #endif",
+            "",
+            "                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {",
+            "                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {",
+            "                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]",
+            "                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;",
+            "                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);",
+            "                        }",
+            "                    }",
+            "                }",
+            "            }",
+            "",
+            "        }",
+            "#endif",
+        ])
+        out_mm = builder.transform_mul_mm_active_col_cull(synthetic_mm)
+        self.assertIn("if (warp_c * WN + tiwc * TN < _ne1) {", out_mm)
+        self.assertIn("if (warp_c * WN + wsic * WSUBN + tiwc * TN + cc >= _ne1) {", out_mm)
+        with self.assertRaises(ValueError):
+            builder.transform_mul_mm_active_col_cull(synthetic_mm.replace("dot_product_v2", "missing_dot"))
+
+        ld = builder.build_link_command(
+            ["ld.lld.exe", "--wrap=llama_process", "D:/old/P1-bd9fc70fe0a593d5-entry.o", "-o", "D:/old/pie.elf"],
+            Path("D:/out/entry.o"),
+            Path("D:/out/pie.elf"),
+            {},
+            ps5_shader_objects=(Path("D:/out/ps5_prov.o"), Path("D:/out/ps5_assets.o")),
+        )
+        self.assertIn("--wrap=qwen_app_prepare_shader_code", ld)
+        self.assertEqual(ld[-2:], [str(Path("D:/out/ps5_prov.o")), str(Path("D:/out/ps5_assets.o"))])
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        import hashlib
+        spv_word = b"\x03\x02\x23\x07\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
+        spv_sha = hashlib.sha256(spv_word).digest()
+        sha_arr = ",".join(str(b) for b in spv_sha)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "hash/sha256").mkdir(parents=True)
+            (tmp_path / "hash/sha256/sha256.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <stddef.h>",
+                    "typedef struct { unsigned char first; size_t len; } sha256_t;",
+                    "void sha256_init(sha256_t * s);",
+                    "void sha256_update(sha256_t * s, const unsigned char * d, size_t n);",
+                    "void sha256_final(sha256_t * s, unsigned char out[32]);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "ps5_compute_shader_assets.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#define QWEN_PS5_COMPUTE_SHADER_COUNT 1u",
+                    'extern "C" {',
+                    "extern const unsigned char orig_tok[];",
+                    "extern const unsigned char repl_spv[];",
+                    "}",
+                    f"static const unsigned char expected_digest[32] = {{{sha_arr}}};",
+                    "static const qwen_app::FusedShaderSource qwen_ps5_compute_shader_sources[1] = {",
+                    "    {orig_tok, 24u, 16u, repl_spv, 20u, expected_digest}",
+                    "};",
+                ]),
+                encoding="utf-8",
+            )
+            probe_cpp = tmp_path / "shader_prov_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "#include <cstring>",
+                    "#include <stdexcept>",
+                    'extern "C" {',
+                    '#include "hash/sha256/sha256.h"',
+                    "extern const unsigned char orig_tok[24] = {1};",
+                    "extern const unsigned char other_tok[24] = {2};",
+                    "alignas(4) extern const unsigned char repl_spv[20] = {0x03,0x02,0x23,0x07,0x00,0x00,0x01,0x00,0,0,0,0,1,0,0,0,0,0,0,0};",
+                    f"static const unsigned char kExpected[32] = {{{sha_arr}}};",
+                    "static bool g_corrupt_digest = false;",
+                    "void sha256_init(sha256_t * s) { s->first = 0; s->len = 0; }",
+                    "void sha256_update(sha256_t * s, const unsigned char * d, size_t n) { if (n) s->first = d[0]; s->len += n; }",
+                    "void sha256_final(sha256_t * s, unsigned char out[32]) {",
+                    "    if (!g_corrupt_digest && s->len == 20 && s->first == 0x03) std::memcpy(out, kExpected, 32);",
+                    "    else std::memset(out, 0, 32);",
+                    "}",
+                    "static int g_real_calls = 0, g_complete_calls = 0;",
+                    "static int g_fake_lease_obj = 7;",
+                    "const void * __real_qwen_app_prepare_shader_code(const void * st, std::size_t b, std::size_t * dec, void ** ls) {",
+                    "    ++g_real_calls; *dec = (st == orig_tok) ? 16u : b; *ls = &g_fake_lease_obj; return st;",
+                    "}",
+                    "void qwen_app_complete_shader_code(void * ls) { if (ls == &g_fake_lease_obj) ++g_complete_calls; }",
+                    "const void * __wrap_qwen_app_prepare_shader_code(const void *, std::size_t, std::size_t *, void **);",
+                    "void qwen_ps5_shader_counts(std::uint64_t *, std::size_t) noexcept;",
+                    "}",
+                    "int main() {",
+                    "    std::size_t dec = 0; void * ls = nullptr;",
+                    "    // 1. Non-overridden token delegates directly without touching replacement count.",
+                    "    if (__wrap_qwen_app_prepare_shader_code(other_tok, 24u, &dec, &ls) != other_tok) return 1;",
+                    "    std::uint64_t cnt = 99;",
+                    "    qwen_ps5_shader_counts(&cnt, 1);",
+                    "    if (cnt != 0 || g_real_calls != 1) return 2;",
+                    "    // 2. Stored-size mismatch fails closed.",
+                    "    bool threw = false;",
+                    "    try { (void)__wrap_qwen_app_prepare_shader_code(orig_tok, 20u, &dec, &ls); } catch (const std::runtime_error &) { threw = true; }",
+                    "    if (!threw) return 3;",
+                    "    // 3. Matching token verifies original lease + SHA-256 and retains lease for caller retirement.",
+                    "    ls = nullptr; dec = 0;",
+                    "    if (__wrap_qwen_app_prepare_shader_code(orig_tok, 24u, &dec, &ls) != repl_spv) return 4;",
+                    "    if (dec != 20u || ls != &g_fake_lease_obj || g_complete_calls != 0) return 5;",
+                    "    qwen_ps5_shader_counts(&cnt, 1);",
+                    "    if (cnt != 1) return 6;",
+                    "    // 4. Digest mismatch releases lease immediately and throws.",
+                    "    g_corrupt_digest = true; threw = false; ls = nullptr;",
+                    "    try { (void)__wrap_qwen_app_prepare_shader_code(orig_tok, 24u, &dec, &ls); } catch (const std::runtime_error &) { threw = true; }",
+                    "    if (!threw || ls != nullptr || g_complete_calls != 1) return 7;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "shader_prov_probe.exe"
+            r_cc = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    f"-I{tmp_path}",
+                    f"-I{ROOT / 'native/app'}",
+                    str(probe_cpp),
+                    str(ROOT / "native/app/ps5_compute_shader_provider.cpp"),
+                    "-o",
+                    str(probe_exe),
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
