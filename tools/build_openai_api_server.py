@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+from driver_inputs import validate_driver
 from driver_table_storage import audit_linked_storage
+from native_driver import overlay_cold_tables_archive
 
 IMPORT_STUBS = (
     "libSceAgc.so",
@@ -39,7 +41,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "n4b_ple_precast_and_joined_kv_fusion") -> str:
+def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "d1b_radv_mid_split_gl2_retention") -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -314,6 +316,7 @@ def build_link_command(
     capture_obj: Path | None = None,
     cache_obj: Path | None = None,
     model_graph_obj: Path | None = None,
+    driver_archive: Path | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
     ld: list[str] = []
@@ -354,6 +357,9 @@ def build_link_command(
             continue
         if model_graph_obj is not None and ("P1-bd7f0537af692d66-model_graph.o" in arg or "P1-bd7f0537af692d66-model_graph.o" in resolved):
             ld.append(str(model_graph_obj))
+            continue
+        if driver_archive is not None and ("b427b2134d4e447a-libvulkan-cold-tables.a" in arg or "b427b2134d4e447a-libvulkan-cold-tables.a" in resolved):
+            ld.append(str(driver_archive))
             continue
         ld.append(resolved)
     if "--wrap=llama_process" not in ld:
@@ -724,7 +730,9 @@ def main() -> None:
     parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner .o object")
     parser.add_argument("--identities-object", type=Path, default=None, help="Optional override required-input-identities .o object")
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
-    parser.add_argument("--arm", default="n4b_ple_precast_and_joined_kv_fusion", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--driver-root", type=Path, default=None, help="Optional pinned PS5-Vulkan-Inference checkout root")
+    parser.add_argument("--driver-manifest", type=Path, default=None, help="Optional build_profile.py manifest.private.json for selected driver overlay")
+    parser.add_argument("--arm", default="d1b_radv_mid_split_gl2_retention", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -866,6 +874,25 @@ def main() -> None:
     if miss_mg:
         raise RuntimeError(f"Model graph object missing required symbols: {sorted(miss_mg)}")
 
+    driver_archive_override: Path | None = None
+    changed_driver_members: list[str] = []
+    if (args.driver_root is None) != (args.driver_manifest is None):
+        raise ValueError("--driver-root and --driver-manifest must be supplied together")
+    if args.driver_root is not None and args.driver_manifest is not None:
+        lock = json.loads((ROOT / "native/qwen_flash_next/dependencies.lock.json").read_text(encoding="utf-8"))
+        selected_drv = validate_driver(args.driver_root, args.driver_manifest, lock["ps5_vulkan_inference"])
+        orig_cold_tables = Path(
+            next(v for k, v in remap.items() if "b427b2134d4e447a-libvulkan-cold-tables.a" in v or "b427b2134d4e447a-libvulkan-cold-tables.a" in k)
+        )
+        driver_archive_override, changed_driver_members = overlay_cold_tables_archive(
+            orig_cold_tables,
+            Path(selected_drv["archive_path"]),
+            selected_drv["changed_members"],
+            llvm_bin / "llvm-ar.exe",
+            out_dir,
+            env=env,
+        )
+
     pie_elf = out_dir / "qwen-native.pie.elf"
     ld = build_link_command(
         reb["link_command"],
@@ -877,6 +904,7 @@ def main() -> None:
         capture_obj=capture_obj,
         cache_obj=cache_obj,
         model_graph_obj=model_graph_obj,
+        driver_archive=driver_archive_override,
     )
     res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_ld.returncode != 0:
@@ -920,6 +948,7 @@ def main() -> None:
         "eboot_sha256": sha256,
         "driver_tables": drv_geom["table_count"],
         "driver_pool_sha256": drv_geom["actual_linked_pool_SHA256"],
+        "changed_driver_members": changed_driver_members,
         "PS5_operations": 0,
     }
     (out_dir / f"receipt-{args.arm}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

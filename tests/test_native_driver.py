@@ -100,6 +100,26 @@ class NativeComposition(unittest.TestCase):
             self.assertFalse((root / "out/manifest.private.json").exists())
             self.assertEqual(sha(base), native_lock["base_archive_sha256"])
 
+    def test_multi_member_profile_admitted_while_protected_members_rejected(self):
+        extra = {("radv_queue.c.o", 0), ("winsys_ps5_radv_ps5_cs.c.o", 0)}
+        full_members = PROFILE_MEMBERS | extra
+        ref = {key: "original-" + key[0] for key in full_members | NATIVE_COMPATIBILITY | {GENERIC_PLATFORM}}
+        ref.update({("unchanged-%d.o" % n, 0): "body-%d" % n for n in range(704 - len(ref))})
+        base = dict(ref)
+        del base[GENERIC_PLATFORM]
+        base[NATIVE_PLATFORM] = "native-platform"
+        for key in NATIVE_COMPATIBILITY:
+            base[key] = "native-" + key[0]
+        sel = dict(ref)
+        for key in full_members:
+            sel[key] = "selected-" + key[0]
+        check_plan(base, ref, sel, full_members)
+        after = {**base, **{key: sel[key] for key in full_members}}
+        verify_composition(base, after, sel, full_members)
+        for forbidden in (*NATIVE_COMPATIBILITY, NATIVE_PLATFORM, ("ac_parse_ib.c.o", 0)):
+            with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
+                check_plan(base, ref, sel, full_members | {forbidden})
+
 
 if __name__ == "__main__":
     unittest.main()

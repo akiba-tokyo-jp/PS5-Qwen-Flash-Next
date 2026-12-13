@@ -10,8 +10,9 @@ Experimental **Qwen3.8-Flash-Next** inference on a single **PlayStation 5** usin
 
 Learned inference runs natively on the console via a pinned `llama.cpp`/GGML Vulkan backend and PS5 RADV driver; the host PC prepares quantized weights, builds the SELF executable, and runs verification suites. Model weights, native binaries, SDKs, and private provenance inputs are supplied separately, and committed console execution/deployment flags in [`config/development.json`](config/development.json) remain disabled. Start with the [documentation guide](docs/README.md).
 
-### Key Optimizations (`n4b_ple_precast_and_joined_kv_fusion`)
+### Key Optimizations (`d1b_radv_mid_split_gl2_retention`)
 
+* **RADV mid-chain preamble `GL2` retention & light `BOTTOM_OF_PIPE_TS` completion `GCR`** (`cumulative-gl2-mid-split`): retires unobserved queue submissions (`signal_count == 0`) with `GCR=0x000`, emits `GCR=0x200` (`GL2_WB` without `GL2_INV`) on host-signaled submissions, omits redundant non-waiting `INV_ICACHE`, and retains shared `GL2` across non-waiting mid-chain queue preambles.
 * **QD=8 zero-copy NVMe -> GPU Direct scatter DMA** (`native/app/direct_gpu_bundle_io.inc`): dispatches layer-wide `O_DIRECT` `preadv` scatter reads across 8 workers directly into canary-verified `HostVisible | HostCoherent | DeviceLocal` Vulkan expert-cache banks (0 extra FDs, 0 extra Direct memory bytes).
 * **6-slot PS5 Direct-memory prefix/turn-end cache** (`native/app/qwen_api_optim.h`): reuses canonical 32-token and `kpool`-aligned sequence checkpoints while preserving a 1 GiB Direct-memory reserve floor.
 * **Pipelined Vulkan prefill submissions** (`native/app/vk_prefill_pipeline.h`): overlaps CPU command recording with GPU execution on multi-token (`>= 4`) prefill batches while keeping 1-token decode serialized.
@@ -22,20 +23,20 @@ Full stage-by-stage benchmark history and excluded candidates are recorded in [p
 
 ### Measured Performance
 
-#### OpenAI-compatible HTTP/SSE server (`2026-12-12`, `qwen3.8-flash-next`, `n_ctx = 2048`)
+#### OpenAI-compatible HTTP/SSE server (`2026-12-13`, `qwen3.8-flash-next`, `n_ctx = 2048`)
 
 17-request live HTTP suite on one PS5 with **17/17 exact greedy token parity** against the `2_prefix_reuse` control (`0_baseline`):
 
 | Workload regime | Prompt / reuse | Prefill | Decode rate / suite total |
 | --- | --- | ---: | ---: |
-| Cold application cache (`R0_cold`) | 67 tok (0 reused) | **4,989.2 ms** | **11.264 tok/s** |
-| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,933.3 / 10,439.6 ms** | **14.080 / 12.878 tok/s** |
-| Exact-prefix hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **19.2 / 20.1 ms** | **21.795 / 21.846 tok/s** (**25.290 tok/s** fully warm) |
-| Shared-prefix hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,030.4 ms** | **13.517 tok/s** |
-| Single-turn mean / warm-exact mean | 6 single-turn cases | — | **15.897 / 19.053 tok/s** |
-| Interleaved 2-session multi-turn (6 turns) | 876 / 1,344 follow-up tok reused | **18,092.8 ms** (-58.70%) | **14.131 tok/s** |
-| 761-token long prefill (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok -> 49 / 50 tok | **29,616.3 ms** (**25.70 tok/s**) | **13.828 / 15.173 tok/s** |
-| Full 17-request HTTP suite total | 17 requests | — | **122,706.4 ms** (-33.01% vs `183,169.0 ms`) |
+| Cold application cache (`R0_cold`) | 67 tok (0 reused) | **4,971.6 ms** | **11.425 tok/s** |
+| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,923.3 / 10,415.7 ms** | **14.374 / 13.095 tok/s** |
+| Exact-prefix hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **18.8 / 19.6 ms** | **22.250 / 22.169 tok/s** |
+| Shared-prefix hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **2,021.0 ms** | **13.781 tok/s** |
+| Single-turn mean / warm-exact mean | 6 single-turn cases | — | **16.182 / 19.442 tok/s** |
+| Interleaved 2-session multi-turn (6 turns) | 876 / 1,344 follow-up tok reused | **18,049.6 ms** (-58.80%) | **14.354 tok/s** |
+| 761-token long prefill (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok -> 49 / 50 tok | **29,561.9 ms** (**25.74 tok/s**) | **14.037 / 15.421 tok/s** |
+| Full 17-request HTTP suite total | 17 requests | — | **122,247.0 ms** (-33.26% vs `183,169.0 ms`; `-459.4 ms` vs `N4B`) |
 
 #### Underlying R1 + P1 engine baseline (`2026-11-02`, pre-OpenAI server)
 
@@ -84,7 +85,7 @@ See [getting started](docs/getting-started.md) and [architecture](docs/architect
 | --- | --- |
 | Model | `Qwen/Qwen3.8-Flash-Next` (`de4b8e4d43b917e7706784d8bb445c9af86a3540`) |
 | llama.cpp / GGML | `0a1ef309cdbb9f2024f58a38fb4c42352c5db569` |
-| PS5 Vulkan driver | `akiba-tokyo-jp/PS5-Vulkan-Inference` (`872cc1264ad8ba5d6b888b092968fa5858a38c58`, profile `cumulative-idle`, persistent shader caches disabled) |
+| PS5 Vulkan driver | `akiba-tokyo-jp/PS5-Vulkan-Inference` (`9b7c45d8f00c95344a3050351290eae2a471e8f6`, profile `cumulative-gl2-mid-split`, persistent shader caches disabled) |
 
 Full lock metadata: [`native/qwen_flash_next/dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json) · Driver contract: [driver integration](docs/driver-integration.md) · Maintenance: [branch policy](docs/repository-maintenance.md).
 
@@ -103,8 +104,9 @@ Project-authored code is [MIT licensed](LICENSE); model weights follow separate 
 
 NVMe SSDからのMoE Expertストリーミングと共有メモリ上の3,712スロット常駐キャッシュを組み合わせ、PS5本体上の `llama.cpp`/GGML VulkanバックエンドおよびPS5 RADVドライバで推論を実行します。モデル重み・実行バイナリ・SDK・非公開provenance入力は本リポジトリに含まれず、[`config/development.json`](config/development.json) の実機実行・デプロイフラグは無効のまま維持されています。詳細は [ドキュメント案内](docs/README.md) を参照してください。
 
-### 主な最適化構成（`n4b_ple_precast_and_joined_kv_fusion`）
+### 主な最適化構成（`d1b_radv_mid_split_gl2_retention`）
 
+* **RADV 中間Submitプリアンブル `GL2` 保持＆軽量 `BOTTOM_OF_PIPE_TS` 完了 `GCR`**（`cumulative-gl2-mid-split`）：未観測Queue Submit（`signal_count == 0`）を `GCR=0x000`、シグナル付きSubmitを `GCR=0x200`（`GL2_WB` のみ、`GL2_INV` なし）で完了記録し、非待機プリアンブルの冗長 `INV_ICACHE` 省略と中間Submit直後の `GL2` 保持を実行。
 * **QD=8 ゼロコピー NVMe -> GPU Direct 散布DMA**（`native/app/direct_gpu_bundle_io.inc`）：PS5の物理8コアに合わせた8並列 `O_DIRECT` `preadv` により、SSD上のExpertバンドルからGPU Direct上のVulkanキャッシュバンクへ直接ゼロコピー転送（追加FDゼロ・追加Directメモリ消費ゼロ）。
 * **6スロット PS5 Directメモリ Prefix / Turn-end キャッシュ**（`native/app/qwen_api_optim.h`）：1 GiBのDirectメモリ予備領域を保持しつつ、32トークンカノニカル境界および `kpool` 境界のシーケンス状態を高速再利用。
 * **マルチトークンPrefillのVulkan非同期パイプライン化**（`native/app/vk_prefill_pipeline.h`）：4トークン以上のPrefillバッチ中のみCPUコマンド記録とGPU実行を非同期オーバーラップさせ、1トークンDecodeは直列1-submitを維持。
@@ -115,20 +117,20 @@ NVMe SSDからのMoE Expertストリーミングと共有メモリ上の3,712ス
 
 ### 実測パフォーマンス
 
-#### OpenAI互換 HTTP/SSE サーバー（`2026-12-12`、`qwen3.8-flash-next`、`n_ctx = 2048`）
+#### OpenAI互換 HTTP/SSE サーバー（`2026-12-13`、`qwen3.8-flash-next`、`n_ctx = 2048`）
 
 PS5実機1台における17リクエストHTTPベンチマーク（基準 `2_prefix_reuse` = `0_baseline` に対し **17/17 Greedyトークン完全一致**）：
 
 | ワークロード条件 | プロンプト / 再利用トークン | Prefill 時間 | Decode 速度 / スイート総時間 |
 | --- | --- | ---: | ---: |
-| Cold（起動直後・空キャッシュ `R0_cold`） | 67 tok（再利用 0） | **4,989.2 ms** | **11.264 tok/s** |
-| Retained（Expert保持・新規質問 `R1` / `R3_long`） | 44 / 246 tok（再利用 0） | **1,933.3 / 10,439.6 ms** | **14.080 / 12.878 tok/s** |
-| Exact-prefix ヒット（`R2` / `R4_long`） | 44 / 246 tok（100% 再利用） | **19.2 / 20.1 ms** | **21.795 / 21.846 tok/s**（フルウォーム時 **25.290 tok/s**） |
-| Shared-prefix ヒット（`R5_long_shared_prefix`） | 241 tok（192 再利用） | **2,030.4 ms** | **13.517 tok/s** |
-| 単発6条件 平均 / Warm・Exact 平均 | 単発 6 ケース | — | **15.897 / 19.053 tok/s** |
-| 2セッション交互マルチターン（計6ターン） | 追従 876 / 1,344 tok 再利用 | **18,092.8 ms**（-58.70%） | **14.131 tok/s** |
-| 761トークン長文Prefill（`LP2`）＆ 回復（`LP3` / `LP4`） | 761 tok -> 49 / 50 tok | **29,616.3 ms**（**25.70 tok/s**） | **13.828 / 15.173 tok/s** |
-| 17リクエスト HTTPスイート総実行時間 | 全 17 リクエスト | — | **122,706.4 ms**（初期 `183,169.0 ms` 比 **-33.01%**） |
+| Cold（起動直後・空キャッシュ `R0_cold`） | 67 tok（再利用 0） | **4,971.6 ms** | **11.425 tok/s** |
+| Retained（Expert保持・新規質問 `R1` / `R3_long`） | 44 / 246 tok（再利用 0） | **1,923.3 / 10,415.7 ms** | **14.374 / 13.095 tok/s** |
+| Exact-prefix ヒット（`R2` / `R4_long`） | 44 / 246 tok（100% 再利用） | **18.8 / 19.6 ms** | **22.250 / 22.169 tok/s** |
+| Shared-prefix ヒット（`R5_long_shared_prefix`） | 241 tok（192 再利用） | **2,021.0 ms** | **13.781 tok/s** |
+| 単発6条件 平均 / Warm・Exact 平均 | 単発 6 ケース | — | **16.182 / 19.442 tok/s** |
+| 2セッション交互マルチターン（計6ターン） | 追従 876 / 1,344 tok 再利用 | **18,049.6 ms**（-58.80%） | **14.354 tok/s** |
+| 761トークン長文Prefill（`LP2`）＆ 回復（`LP3` / `LP4`） | 761 tok -> 49 / 50 tok | **29,561.9 ms**（**25.74 tok/s**） | **14.037 / 15.421 tok/s** |
+| 17リクエスト HTTPスイート総実行時間 | 全 17 リクエスト | — | **122,247.0 ms**（初期 `183,169.0 ms` 比 **-33.26%**、`N4B` 比 `-459.4 ms`） |
 
 #### 基盤エンジン基準値 `R1 + P1`（`2026-11-02`、OpenAIサーバー統合前）
 
@@ -163,6 +165,6 @@ python -B -m unittest discover -s tests -p test_openai_api_server.py -v
 
 * **モデル**：`Qwen/Qwen3.8-Flash-Next`（`de4b8e4d43b917e7706784d8bb445c9af86a3540`）
 * **llama.cpp / GGML**：`0a1ef309cdbb9f2024f58a38fb4c42352c5db569`
-* **PS5 Vulkan ドライバ**：`akiba-tokyo-jp/PS5-Vulkan-Inference`（`872cc1264ad8ba5d6b888b092968fa5858a38c58`、`cumulative-idle`、永続シェーダキャッシュ無効）— 詳細は [`dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json) と [driver integration](docs/driver-integration.md) を参照
+* **PS5 Vulkan ドライバ**：`akiba-tokyo-jp/PS5-Vulkan-Inference`（`9b7c45d8f00c95344a3050351290eae2a471e8f6`、`cumulative-gl2-mid-split`、永続シェーダキャッシュ無効）— 詳細は [`dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json) と [driver integration](docs/driver-integration.md) を参照
 * **主要ディレクトリ**：[`native/app/`](native/app/)（OpenAIサーバー・エンジン・各種キャッシュ/高速パス）、[`native/qwen_flash_next/`](native/qwen_flash_next/)・[`patches/llama/`](patches/llama/)（起動/整合性契約・エンジンパッチ）、[`tools/`](tools/)・[`tests/`](tests/)（ビルダー・単体テスト）、[`config/`](config/)・[`web/`](web/)・[`docs/`](docs/README.md)（設定・読み取り専用モニタ・技術文書、[ブランチ運用方針](docs/repository-maintenance.md)）
 * **ライセンス**：本プロジェクト作成コードは [MIT License](LICENSE)、モデル重みはQwenライセンス規約、サードパーティ製コンポーネントは各ライセンスに従います（[dependencies and licenses](docs/dependencies-and-licenses.md)）。SonyおよびQwenとは無関係の非公式コミュニティ研究プロジェクトです（[CONTRIBUTING.md](CONTRIBUTING.md)）。
