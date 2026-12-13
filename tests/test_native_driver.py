@@ -101,7 +101,12 @@ class NativeComposition(unittest.TestCase):
             self.assertEqual(sha(base), native_lock["base_archive_sha256"])
 
     def test_multi_member_profile_admitted_while_protected_members_rejected(self):
-        extra = {("radv_queue.c.o", 0), ("winsys_ps5_radv_ps5_cs.c.o", 0)}
+        extra = {
+            ("radv_queue.c.o", 0),
+            ("winsys_ps5_radv_ps5_cs.c.o", 0),
+            ("meta_radv_meta_buffer.c.o", 0),
+            ("radv_cmd_buffer.c.o", 0),
+        }
         full_members = PROFILE_MEMBERS | extra
         ref = {key: "original-" + key[0] for key in full_members | NATIVE_COMPATIBILITY | {GENERIC_PLATFORM}}
         ref.update({("unchanged-%d.o" % n, 0): "body-%d" % n for n in range(704 - len(ref))})

@@ -16,7 +16,7 @@ from driver_inputs import sha, validate_driver
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE_MEMBERS = {("radv_shader.c.o", 0), ("winsys_ps5_radv_ps5_winsys.c.o", 0)}
-ALLOWED_DRIVER_PROFILES = {"cumulative-idle", "cumulative-gl2-mid-split"}
+ALLOWED_DRIVER_PROFILES = {"cumulative-idle", "cumulative-gl2-mid-split", "cumulative-compute-gl2"}
 NATIVE_PLATFORM = ("radv_ps5_platform_native.o", 0)
 GENERIC_PLATFORM = ("winsys_ps5_radv_ps5_platform.c.o", 0)
 NATIVE_COMPATIBILITY = {("radv_device.c.o", 0), ("radv_device_memory.c.o", 0),

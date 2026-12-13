@@ -72,7 +72,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "d1b_radv_mid_split_gl2_retention"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
         self.assertIn("ctx_params.n_rs_seq = 0;", out_default)

@@ -3,10 +3,10 @@
 ## Source/profile selection and historical provenance
 
 The qualified application lineage selects PS5-Vulkan-Inference revision
-`9b7c45d8f00c95344a3050351290eae2a471e8f6`, profile `cumulative-gl2-mid-split`
-(`archive_sha256`: `504bfe97ed27093bc298dbc4fe0f345d01dd09ae22931c6bbeefa6b2e5ea1978`,
-extending `872cc1264ad8ba5d6b888b092968fa5858a38c58` / `cumulative-idle` with
-`0001-ps5-retain-mid-split-gl2-and-light-eop.patch`), with persistent
+`50651b28f43cd46dbfe6024dfa7974f408a877de`, profile `cumulative-compute-gl2`
+(`archive_sha256`: `b00ffdba8c65568786f1098e3119e2649d94548464bec3b4e2f7acea65c2f06f`,
+extending `cumulative-gl2-mid-split` with
+`0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch`), with persistent
 shader/pipeline caches disabled while preserving all native compatibility,
 platform, and lossless cold-table archive members. See [current status](project-status.md)
 and [architecture](architecture.md). Driver builds must retain their exact source,
