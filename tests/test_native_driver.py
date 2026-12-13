@@ -106,6 +106,8 @@ class NativeComposition(unittest.TestCase):
             ("winsys_ps5_radv_ps5_cs.c.o", 0),
             ("meta_radv_meta_buffer.c.o", 0),
             ("radv_cmd_buffer.c.o", 0),
+            ("disk_cache.c.o", 0),
+            ("vk_pipeline_cache.c.o", 0),
         }
         full_members = PROFILE_MEMBERS | extra
         ref = {key: "original-" + key[0] for key in full_members | NATIVE_COMPATIBILITY | {GENERIC_PLATFORM}}

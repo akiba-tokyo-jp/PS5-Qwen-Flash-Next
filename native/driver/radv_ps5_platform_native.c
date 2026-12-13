@@ -223,7 +223,16 @@ radv_ps5_window_replayable(void)
 static void
 radv_ps5_platform_once(void)
 {
-   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+   {
+      const char *profile_cache_id = getenv("RADV_PS5_PROFILE_CACHE_ID");
+      if (profile_cache_id && profile_cache_id[0]) {
+         setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+         setenv("MESA_DISK_CACHE_DATABASE", "1", 0);
+         setenv("MESA_DISK_CACHE_DATABASE_EXCLUSIVE", "1", 0);
+      } else {
+         setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+      }
+   }
    /* Order-only comparison: init before the first real arena allocation.
     * the frontend has opened its own log. Mandatory --wrap=sceAgcInit
     * records durable BEFORE/RETURN, enforces one version8 call, and main
