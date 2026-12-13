@@ -22,11 +22,11 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (retained across requests on a single inference worker thread) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token boundary & `kpool`-aligned turn-end snapshots) |
-| Steady-state serving path | `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, layer-wide QD=8 zero-copy `O_DIRECT` `preadv` scatter DMA directly into GPU Direct cache banks, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2` light `BOTTOM_OF_PIPE_TS` completion `GCR` + mid-chain preamble `GL2` retention + non-graphics compute queue CB/DB EOP wait elision & barrier `GL2` retention) |
+| Steady-state serving path | `d3b2_d2_radv_compute_gl2_and_shader_cache` (1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, layer-wide QD=8 zero-copy `O_DIRECT` `preadv` scatter DMA directly into GPU Direct cache banks, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` light `BOTTOM_OF_PIPE_TS` completion `GCR` + mid-chain preamble `GL2` retention + non-graphics compute queue CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
-| Driver | `50651b28…`, selected `cumulative-compute-gl2` |
-| Persistent shader/pipeline caches | Disabled |
+| Driver | `d03eaf7e…`, selected `cumulative-compute-gl2-cache` |
+| Persistent shader/pipeline caches | Enabled by default only under Blake3 profile-scoped `RADV_PS5_PROFILE_CACHE_ID` (`cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11`, `MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`); hard-disabled whenever `shader_cache_enabled: false` or `RADV_PS5_PROFILE_CACHE_ID` is unset |
 
 Historical Top2, smaller-cache and original-BF16 profiles are research controls.
 Their settings must not replace actual latest request observations. The lock

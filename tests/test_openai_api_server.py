@@ -33,7 +33,15 @@ SYNTHETIC_CANDIDATE = NL.join([
     "}",
     "int main(int argc, char ** argv) {",
     "        const auto startup = qwen_app::read_startup(argc, argv);",
+    '        if (setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) || setenv("LLAMA_APP_NO_MMAP_PREFETCH", "1", 1) || false) throw std::runtime_error("cache");',
     '        qwen_native_gpu_initialize((startup.admission_report+".driver.log").c_str());',
+    "        qwen_native_driver_begin();",
+    "        llama_backend_init();",
+    "        auto device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);",
+    "        if (!device) device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);",
+    "        std::size_t driver_free = 0, driver_total = 0,vulkan_reported_free=0;",
+    '        if(!device) throw std::runtime_error("A qualified native Vulkan device is required");',
+    "        ggml_backend_dev_memory(device, &vulkan_reported_free, &driver_total);",
     '        if(!verify_all)prior_shader=read_prior_shader_CPU(storage.at("prior_native_CPU"),declared);',
     "        if (false) {",
     "                } else",
@@ -47,6 +55,7 @@ SYNTHETIC_CANDIDATE = NL.join([
     "        qwen_app::require_model_free_checkpoint_report(read_completed_native_report(checkpoint_proof),checkpoint_proof);",
     "        qwen_app::require_resident_phase_VM(policy,read_completed_native_report(buffer_proof),true);",
     "        const auto worker_price=qwen_app::resident_worker_price(worker_proof,read_completed_native_report(worker_proof));",
+    "        model = llama_model_load_from_splits(Expert_Q2_cpaths.data(),Expert_Q2_cpaths.size(),model_params);",
     "        context = llama_init_from_model(model, qwen_app::streaming_context_params(",
     "            true ? qwen_app::first_context_tokens : 4096, cache_bytes, prefill_tokens));",
     "    // Dedicated finite comparisons after the original model/context admission.",
@@ -72,7 +81,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "d3b2_d2_radv_compute_gl2_and_shader_cache"', out_default)
+        self.assertIn('"RADV_PS5_PROFILE_CACHE_ID"', out_default)
+        self.assertIn('"MESA_DISK_CACHE_DATABASE_EXCLUSIVE"', out_default)
+        self.assertIn('"shader_cache"', out_default)
+        self.assertIn('"startup_timings"', out_default)
         self.assertNotIn("engine->set_stage_observer(observed_inference_stage)", out_default)
         self.assertIn("struct RequestGpuBoundary", out_default)
         self.assertIn("ctx_params.n_rs_seq = 0;", out_default)
@@ -224,6 +237,33 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn(str(Path("D:/out/model_graph.o")), ld)
         self.assertIn(str(Path("D:/out/libvulkan-cold-tables.selected.a")), ld)
         self.assertIn("D:/retained/retained_lib.a", ld)
+
+        plat_cc = builder.build_native_platform_compile_command(
+            [
+                "clang.exe",
+                "--target=x86_64-sie-ps5",
+                "-MD",
+                "-MQ",
+                "target.o",
+                "-MF",
+                "target.d",
+                "-Iold/PS5-Qwen-Flash-Next/native/driver",
+                "-Iold/PS5_Mesa/src/amd/vulkan/winsys/ps5",
+                "-c",
+                "old_platform.c",
+                "-o",
+                "old_platform.o",
+            ],
+            Path("D:/repo/native/driver/radv_ps5_platform_native.c"),
+            Path("D:/out/radv_ps5_platform_native.o"),
+            Path("D:/repo/native/driver"),
+            Path("D:/mesa"),
+        )
+        self.assertNotIn("-MD", plat_cc)
+        self.assertNotIn("-MF", plat_cc)
+        self.assertIn(f"-I{Path('D:/repo/native/driver')}", plat_cc)
+        self.assertIn(f"-I{Path('D:/mesa/src/amd/vulkan/winsys/ps5')}", plat_cc)
+        self.assertIn(str(Path("D:/out/radv_ps5_platform_native.o")), plat_cc)
 
     def test_transform_cache_all_hit_fastpath_and_fail_closed(self) -> None:
         synthetic_cache = NL.join([

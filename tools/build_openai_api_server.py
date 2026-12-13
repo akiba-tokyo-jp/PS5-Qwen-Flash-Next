@@ -21,6 +21,8 @@ from driver_inputs import validate_driver
 from driver_table_storage import audit_linked_storage
 from native_driver import overlay_cold_tables_archive
 
+DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11"
+
 IMPORT_STUBS = (
     "libSceAgc.so",
     "libSceAgcDriver.so",
@@ -41,7 +43,12 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
     return text.replace(old, new, count) if count > 0 else text.replace(old, new)
 
 
-def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str = "d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision") -> str:
+def transform_candidate_entry(
+    candidate_text: str,
+    tail_text: str,
+    arm_name: str = "d3b2_d2_radv_compute_gl2_and_shader_cache",
+    profile_cache_id: str = DEFAULT_PROFILE_CACHE_ID,
+) -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
     lines = candidate_text.splitlines()
     marker = "// Dedicated finite comparisons after the original model/context admission."
@@ -56,7 +63,21 @@ def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str
         f"#define QWEN_API_ARM_NAME {json.dumps(arm_name)}",
         '#include "openai_server.h"',
         '#include "qwen_api_optim.h"',
+        'extern "C" __attribute__((weak)) void radv_ps5_disk_cache_get_stats(',
+        "    std::uint64_t * enabled_instances,",
+        "    std::uint64_t * hits,",
+        "    std::uint64_t * misses,",
+        "    std::uint64_t * puts_queued,",
+        "    std::uint64_t * puts_done,",
+        "    char scoped_id_out[33]);",
         "int main(int argc, char ** argv) {",
+        "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
+        "    bool qwen_d2_shader_cache_enabled = true;",
+        f"    std::string qwen_d2_profile_cache_id = {json.dumps(profile_cache_id)};",
+        "    std::string qwen_d2_shader_cache_dir;",
+        "    double qwen_d2_backend_init_ms = 0.0;",
+        "    double qwen_d2_model_load_ms = 0.0;",
+        "    double qwen_d2_context_init_ms = 0.0;",
     ])
     head = _require_replace(head, "int main(int argc, char ** argv) {", header_block, "main_includes")
 
@@ -143,6 +164,47 @@ def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str
     ])
     head = _require_replace(head, old_launch, new_launch, "live_external_shader_binding")
 
+    # Configure opt-in profile-isolated persistent Mesa disk/pipeline cache before backend init.
+    head = _require_replace(
+        head,
+        '        if (setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) || setenv("LLAMA_APP_NO_MMAP_PREFETCH", "1", 1) ||',
+        "\n".join([
+            "        try {",
+            "            std::ifstream d2_cfg(cfg_arg);",
+            "            if (d2_cfg) {",
+            "                auto d2_j = Json::parse(d2_cfg);",
+            '                if (d2_j.contains("shader_cache_enabled") && d2_j.at("shader_cache_enabled").is_boolean()) {',
+            '                    qwen_d2_shader_cache_enabled = d2_j.at("shader_cache_enabled").get<bool>();',
+            "                }",
+            '                if (d2_j.contains("shader_cache_profile_id") && d2_j.at("shader_cache_profile_id").is_string()) {',
+            '                    const auto s = d2_j.at("shader_cache_profile_id").get<std::string>();',
+            "                    if (!s.empty()) qwen_d2_profile_cache_id = s;",
+            "                }",
+            "            }",
+            "        } catch (...) {}",
+            "        {",
+            "            const auto slash = startup.admission_report.find_last_of('/');",
+            "            const std::string runtime_dir = (slash != std::string::npos && slash > 0)",
+            "                ? startup.admission_report.substr(0, slash)",
+            '                : std::string("/app0/qwen-runtime");',
+            '            qwen_d2_shader_cache_dir = runtime_dir + "/radv-shader-cache";',
+            "        }",
+            "        if (qwen_d2_shader_cache_enabled && !qwen_d2_profile_cache_id.empty()) {",
+            '            if (setenv("RADV_PS5_PROFILE_CACHE_ID", qwen_d2_profile_cache_id.c_str(), 1) ||',
+            '                setenv("MESA_SHADER_CACHE_DIR", qwen_d2_shader_cache_dir.c_str(), 1) ||',
+            '                setenv("MESA_DISK_CACHE_DATABASE", "1", 1) ||',
+            '                setenv("MESA_DISK_CACHE_DATABASE_EXCLUSIVE", "1", 1)) {',
+            '                throw std::runtime_error("Persistent shader cache environment setup failed");',
+            "            }",
+            "        } else {",
+            "            qwen_d2_shader_cache_enabled = false;",
+            '            unsetenv("RADV_PS5_PROFILE_CACHE_ID");',
+            "        }",
+            '        if (setenv("MESA_SHADER_CACHE_DISABLE", qwen_d2_shader_cache_enabled ? "false" : "true", 1) || setenv("LLAMA_APP_NO_MMAP_PREFETCH", "1", 1) ||',
+        ]),
+        "entry_shader_cache_env",
+    )
+
     # Size context_tokens from runtime app.json within Direct-memory bounds [256, 4096].
     old_ctx = "\n".join([
         "        context = llama_init_from_model(model, qwen_app::streaming_context_params(",
@@ -163,9 +225,46 @@ def transform_candidate_entry(candidate_text: str, tail_text: str, arm_name: str
         "        auto ctx_params = qwen_app::streaming_context_params(",
         "            configured_n_ctx, cache_bytes, prefill_tokens);",
         "        ctx_params.n_rs_seq = 0;",
+        "        const auto qwen_d2_t_ctx0 = std::chrono::steady_clock::now();",
         "        context = llama_init_from_model(model, ctx_params);",
+        "        qwen_d2_context_init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qwen_d2_t_ctx0).count();",
     ])
     head = _require_replace(head, old_ctx, new_ctx, "configurable_context_tokens")
+
+    head = _require_replace(
+        head,
+        "\n".join([
+            "        qwen_native_driver_begin();",
+            "        llama_backend_init();",
+            "        auto device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);",
+            "        if (!device) device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);",
+            "        std::size_t driver_free = 0, driver_total = 0,vulkan_reported_free=0;",
+            '        if(!device) throw std::runtime_error("A qualified native Vulkan device is required");',
+            "        ggml_backend_dev_memory(device, &vulkan_reported_free, &driver_total);",
+        ]),
+        "\n".join([
+            "        qwen_native_driver_begin();",
+            "        const auto qwen_d2_t_backend0 = std::chrono::steady_clock::now();",
+            "        llama_backend_init();",
+            "        auto device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);",
+            "        if (!device) device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);",
+            "        std::size_t driver_free = 0, driver_total = 0,vulkan_reported_free=0;",
+            '        if(!device) throw std::runtime_error("A qualified native Vulkan device is required");',
+            "        ggml_backend_dev_memory(device, &vulkan_reported_free, &driver_total);",
+            "        qwen_d2_backend_init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qwen_d2_t_backend0).count();",
+        ]),
+        "entry_backend_timer",
+    )
+    head = _require_replace(
+        head,
+        "        model = llama_model_load_from_splits(Expert_Q2_cpaths.data(),Expert_Q2_cpaths.size(),model_params);",
+        "\n".join([
+            "        const auto qwen_d2_t_model0 = std::chrono::steady_clock::now();",
+            "        model = llama_model_load_from_splits(Expert_Q2_cpaths.data(),Expert_Q2_cpaths.size(),model_params);",
+            "        qwen_d2_model_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qwen_d2_t_model0).count();",
+        ]),
+        "entry_model_timer",
+    )
 
     # Elide campaign-only historical report reads absent in standalone runtime deployments.
     head = _require_replace(
@@ -680,6 +779,42 @@ def build_route_capture_compile_command(
     return cc
 
 
+def build_native_platform_compile_command(
+    orig_command: list[str],
+    platform_c: Path,
+    platform_obj: Path,
+    native_driver_dir: Path,
+    mesa_source_dir: Path,
+) -> list[str]:
+    """Construct the PS5 clang compile command for native/driver/radv_ps5_platform_native.c."""
+    cc: list[str] = []
+    skip_next = False
+    for arg in orig_command:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-MMD", "-MD"):
+            continue
+        if arg in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg == "-c":
+            cc.extend(["-c", str(platform_c)])
+            skip_next = True
+            continue
+        if arg == "-o":
+            cc.extend(["-o", str(platform_obj)])
+            skip_next = True
+            continue
+        norm = arg.replace("\\", "/").rstrip("/")
+        if norm.startswith("-I") and norm.endswith("/PS5-Qwen-Flash-Next/native/driver"):
+            arg = f"-I{native_driver_dir}"
+        elif norm.startswith("-I") and norm.endswith("/PS5_Mesa/src/amd/vulkan/winsys/ps5"):
+            arg = f"-I{mesa_source_dir / 'src/amd/vulkan/winsys/ps5'}"
+        cc.append(arg)
+    return cc
+
+
 def build_cache_compile_command(
     orig_command: list[str],
     cache_cpp: Path,
@@ -732,7 +867,7 @@ def main() -> None:
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
     parser.add_argument("--driver-root", type=Path, default=None, help="Optional pinned PS5-Vulkan-Inference checkout root")
     parser.add_argument("--driver-manifest", type=Path, default=None, help="Optional build_profile.py manifest.private.json for selected driver overlay")
-    parser.add_argument("--arm", default="d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--arm", default="d3b2_d2_radv_compute_gl2_and_shader_cache", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -754,7 +889,14 @@ def main() -> None:
 
     cand_cpp = prov / "P1-entry-source-65235/candidate-entry.private.cpp"
     tail_inc = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
-    generated = transform_candidate_entry(cand_cpp.read_text(encoding="utf-8"), tail_inc, arm_name=args.arm)
+    lock = json.loads((ROOT / "native/qwen_flash_next/dependencies.lock.json").read_text(encoding="utf-8"))
+    locked_profile_cache_id = lock.get("ps5_vulkan_inference", {}).get("profile_cache_id") or DEFAULT_PROFILE_CACHE_ID
+    generated = transform_candidate_entry(
+        cand_cpp.read_text(encoding="utf-8"),
+        tail_inc,
+        arm_name=args.arm,
+        profile_cache_id=locked_profile_cache_id,
+    )
 
     entry_cpp = out_dir / "qwen_api_entry.private.cpp"
     entry_cpp.write_text(generated, encoding="utf-8", newline="\n")
@@ -879,17 +1021,45 @@ def main() -> None:
     if (args.driver_root is None) != (args.driver_manifest is None):
         raise ValueError("--driver-root and --driver-manifest must be supplied together")
     if args.driver_root is not None and args.driver_manifest is not None:
-        lock = json.loads((ROOT / "native/qwen_flash_next/dependencies.lock.json").read_text(encoding="utf-8"))
-        selected_drv = validate_driver(args.driver_root, args.driver_manifest, lock["ps5_vulkan_inference"])
+        drv_root = args.driver_root.resolve()
+        selected_drv = validate_driver(drv_root, args.driver_manifest, lock["ps5_vulkan_inference"])
         orig_cold_tables = Path(
             next(v for k, v in remap.items() if "b427b2134d4e447a-libvulkan-cold-tables.a" in v or "b427b2134d4e447a-libvulkan-cold-tables.a" in k)
         )
+        platform_obj: Path | None = None
+        npr_path = prov / "native-platform.receipt.private.json"
+        mesa_src_dir = drv_root / "vendor/PS5_Mesa"
+        mesa_bld_dir = drv_root / "build/gpu_probe/radv-ps5-windows"
+        if npr_path.is_file() and mesa_src_dir.is_dir() and mesa_bld_dir.is_dir():
+            npr = json.loads(npr_path.read_text(encoding="utf-8"))
+            plat_cmd_raw = npr.get("compile_command") or npr.get("command")
+            if plat_cmd_raw:
+                platform_obj = out_dir / "radv_ps5_platform_native.o"
+                cc_plat = build_native_platform_compile_command(
+                    plat_cmd_raw,
+                    ROOT / "native/driver/radv_ps5_platform_native.c",
+                    platform_obj,
+                    ROOT / "native/driver",
+                    mesa_src_dir,
+                )
+                res_plat = subprocess.run(
+                    cc_plat,
+                    cwd=str(mesa_bld_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=180,
+                )
+                if res_plat.returncode != 0:
+                    raise RuntimeError(f"Native platform compile failed ({res_plat.returncode}):\n{res_plat.stderr[-4000:]}")
         driver_archive_override, changed_driver_members = overlay_cold_tables_archive(
             orig_cold_tables,
             Path(selected_drv["archive_path"]),
             selected_drv["changed_members"],
             llvm_bin / "llvm-ar.exe",
             out_dir,
+            native_platform_object=platform_obj,
             env=env,
         )
 

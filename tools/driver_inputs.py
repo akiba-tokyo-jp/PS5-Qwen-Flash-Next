@@ -11,6 +11,10 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def sha_lf(path):
+    return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def validate_driver(root, manifest_path, selected):
     root, manifest_path = Path(root).resolve(), Path(manifest_path).resolve()
     revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
@@ -23,7 +27,7 @@ def validate_driver(root, manifest_path, selected):
         relative = Path(entry["path"])
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("Invalid driver source path")
-        if sha(root / relative) != entry["sha256"]:
+        if sha(root / relative) != entry["sha256"] and sha_lf(root / relative) != entry["sha256"]:
             raise ValueError("Driver integration source digest mismatch: " + entry["path"])
     if sha(manifest_path) != selected["profile_manifest_sha256"]:
         raise ValueError("Driver profile manifest differs from the dependency lock")

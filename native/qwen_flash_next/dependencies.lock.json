@@ -16,16 +16,25 @@
   },
   "ps5_vulkan_inference": {
     "repository": "akiba-tokyo-jp/PS5-Vulkan-Inference",
-    "revision": "50651b28f43cd46dbfe6024dfa7974f408a877de",
-    "profile": "cumulative-compute-gl2",
-    "archive_sha256": "b00ffdba8c65568786f1098e3119e2649d94548464bec3b4e2f7acea65c2f06f",
+    "revision": "d03eaf7e66a2595517e17b1b7bbc02823625d8b0",
+    "profile": "cumulative-compute-gl2-cache",
+    "archive_sha256": "2ff760e96d7c90b1d420887d5b8c4fb99e1bb3036beb8c12ab0b49f90cb5e4d8",
     "capture_isa": false,
     "persistent_caches_enabled": false,
-    "profile_scoped_cache_isolation_supported": false,
+    "profile_scoped_cache_isolation_supported": true,
+    "profile_cache_id": "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11",
     "mesa_revision": "1ba9874f478657ccf6da72ce55f0260164cc0bd0",
     "base_archive_sha256": "149ad31788c0c8bc78de971f0f95b931832f3db94eafda38b28bdf2aff1218fa",
-    "profile_manifest_sha256": "6a07eebc8ce61bd6cb33e806af5a06b533c5f3ef233d4ceefcb2448f7e82d805",
+    "profile_manifest_sha256": "fb197c68b52c255397e815152c53a4d25ac21e807a07924e93c90397e252bff0",
     "changed_members": [
+      [
+        "disk_cache.c.o",
+        0
+      ],
+      [
+        "vk_pipeline_cache.c.o",
+        0
+      ],
       [
         "meta_radv_meta_buffer.c.o",
         0
@@ -71,16 +80,20 @@
       {
         "name": "0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch",
         "sha256": "c15e1678285009297d3055a43b80e79a08a73277d40ce94726a741b3964b5d48"
+      },
+      {
+        "name": "0001-ps5-isolate-persistent-cache-by-profile-id.patch",
+        "sha256": "239cf0f3eb1e35c65efc0d03913eedb1bdb645794c85a66694c0b9466ca1fde2"
       }
     ],
     "source_files": [
       {
         "path": "driver/mesa/build_profile.py",
-        "sha256": "0ebd18737c7df149244b818a9e46fc2bc12130105f16ad560cdf0be035fc4a7d"
+        "sha256": "28788310f8d443817577fd97834c1694d1531c3dd489386917ce18564f99e109"
       },
       {
         "path": "driver/mesa/build_members.py",
-        "sha256": "cfb7f5e48004788e54ec4c69f2cc9826deb1555c933b79dd660ba3babc9f179c"
+        "sha256": "e6f54fa5474222a1bb6a00fbf5e4430cea4c0e81e199fa00cf870e9004bd4190"
       },
       {
         "path": "driver/mesa/build_idle_marker.py",
@@ -88,7 +101,7 @@
       },
       {
         "path": "docs/driver_integration_contract.md",
-        "sha256": "efb2108fece6c3320afd4b9c423cf8575cce1d0faeb5c147e4765caec09ba609"
+        "sha256": "8a8e0e56fbe4bcacffb5ee32f3f365a2f86b6b6898c0192aa9fd14aa8800e6cc"
       },
       {
         "path": "tooling/native/app_crt.cpp",
@@ -117,6 +130,10 @@
       {
         "path": "driver/mesa/patches/0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch",
         "sha256": "c15e1678285009297d3055a43b80e79a08a73277d40ce94726a741b3964b5d48"
+      },
+      {
+        "path": "driver/mesa/patches/0001-ps5-isolate-persistent-cache-by-profile-id.patch",
+        "sha256": "239cf0f3eb1e35c65efc0d03913eedb1bdb645794c85a66694c0b9466ca1fde2"
       }
     ]
   },

@@ -8,6 +8,8 @@
         qwen_native_driver_complete();
         resident_sample("original_model_context_completed");
         qwen_native_stage("openai_api_model_ready");
+        const double qwen_d2_startup_to_ready_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qwen_d2_t_main_entry).count();
 
         std::string api_model_id = "qwen3.8-flash-next";
         std::string api_bind = "0.0.0.0";
@@ -63,6 +65,30 @@
                 {"bound", qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_relaxed) != nullptr},
                 {"pipelined_batches", qwen_app::g_vk_prefill_pipelined_batches.load(std::memory_order_relaxed)}
             };
+            {
+                std::uint64_t dc_en = 0, dc_hits = 0, dc_misses = 0, dc_pq = 0, dc_pd = 0;
+                char dc_scoped[33] = {0};
+                if (radv_ps5_disk_cache_get_stats) {
+                    radv_ps5_disk_cache_get_stats(&dc_en, &dc_hits, &dc_misses, &dc_pq, &dc_pd, dc_scoped);
+                }
+                ex["shader_cache"] = {
+                    {"configured_enabled", qwen_d2_shader_cache_enabled},
+                    {"profile_cache_id", qwen_d2_profile_cache_id},
+                    {"scoped_driver_id", std::string(dc_scoped)},
+                    {"cache_dir", qwen_d2_shader_cache_dir},
+                    {"enabled_instances", dc_en},
+                    {"hits", dc_hits},
+                    {"misses", dc_misses},
+                    {"puts_queued", dc_pq},
+                    {"puts_done", dc_pd}
+                };
+                ex["startup_timings"] = {
+                    {"backend_init_ms", qwen_d2_backend_init_ms},
+                    {"model_load_ms", qwen_d2_model_load_ms},
+                    {"context_init_ms", qwen_d2_context_init_ms},
+                    {"startup_to_ready_ms", qwen_d2_startup_to_ready_ms}
+                };
+            }
             {
                 std::uint64_t ple_precast = 0, ple_joined = 0;
                 qwen_ple_fusion_stats(&ple_precast, &ple_joined);

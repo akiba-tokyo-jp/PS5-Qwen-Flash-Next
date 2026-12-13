@@ -2,12 +2,13 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`d3b2_d2_radv_compute_gl2_and_shader_cache`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
 `n4b_ple_precast_and_joined_kv_fusion` + `d1b_radv_mid_split_gl2_retention` +
-`d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision`). Results come from bounded native validation and
+`d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` +
+`d2_profile_isolated_persistent_shader_cache`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -157,9 +158,12 @@ and PLE fusion) extensions:
 | `n4b_ple_precast_and_joined_kv_fusion` | **17 / 17** | 15.897 / 19.053 tok/s | 18,092.8 ms / 14.131 tok/s | 25.70 tok/s / 50,394.6 MB | 13.828 / 15.173 tok/s | 122,706.4 ms | Adopted (Phase N4B) |
 | `d1_radv_light_eop_and_icache` | **17 / 17** | 16.026 / 19.199 tok/s | 18,064.7 ms / 14.296 tok/s | 25.73 tok/s / 50,394.6 MB | 14.039 / 15.337 tok/s | 122,367.6 ms | Extended in D1B |
 | `d1b_radv_mid_split_gl2_retention` | **17 / 17** | 16.098 / 19.373 tok/s | 18,058.6 ms / 14.284 tok/s | 25.72 tok/s / 50,394.6 MB | 13.949 / 15.369 tok/s | 122,247.0 ms | Adopted (Phase D1B) |
+| `d2_profile_isolated_persistent_shader_cache` (warm, standalone on `N4B`) | **17 / 17** | 16.028 / 19.030 tok/s | 18,083.9 ms / 14.098 tok/s | 25.68 tok/s / 50,394.6 MB | 13.844 / 15.137 tok/s | 121,623.1 ms | Adopted (Phase D2) |
 | `d3a_radv_compute_barrier_gl2_retention` | 17 / 17 | 16.099 / 19.333 tok/s | 18,062.1 ms / 14.206 tok/s | 25.71 tok/s / 50,394.6 MB | 13.931 / 15.278 tok/s | 122,305.0 ms | Superseded by D3B2 |
-| `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` | **17 / 17** | **17.354 / 21.179 tok/s** | **17,947.7 ms** / **15.188 tok/s** | **25.83 tok/s** / 50,394.6 MB | **14.815 / 16.335 tok/s** | **119,476.8 ms** | **Adopted (Phase D3B2)** |
+| `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` | **17 / 17** | 17.354 / 21.179 tok/s | 17,947.7 ms / 15.188 tok/s | 25.83 tok/s / 50,394.6 MB | 14.815 / 16.335 tok/s | 119,476.8 ms | Adopted (Phase D3B2) |
 | `d3c_radv_dedup_compute_l2_prefetch` | 17 / 17 | 17.285 / 21.097 tok/s | 17,981.0 ms / 15.038 tok/s | 25.86 tok/s / 50,394.6 MB | 14.790 / 16.289 tok/s | 119,668.4 ms | Rejected (neutral) |
+| `d3b2_d2_cold_populate_shader_cache` (first populate) | **17 / 17** | 17.374 / 21.200 tok/s | 17,929.0 ms / 15.171 tok/s | 25.89 tok/s / 50,394.6 MB | 14.786 / 16.327 tok/s | 119,646.3 ms | Cold-populate pass |
+| `d3b2_d2_radv_compute_gl2_and_shader_cache` (warm cache) | **17 / 17** | **17.542 / 21.202 tok/s** | **17,910.2 ms** / **15.159 tok/s** | **25.77 tok/s** / 50,394.6 MB | **14.823 / 16.328 tok/s** | **118,421.4 ms** | **Adopted (Combined D1B+D3B2+D2)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -343,7 +347,28 @@ to **17.354 / 21.179 tok/s**, Cohort B mean decode to **15.188 tok/s**, 761-tok
 `d3c_radv_dedup_compute_l2_prefetch` (**17 / 17**, **119,668.4 ms**, **+191.6 ms**
 vs `d3b2`) was excluded because async `DST_NOWHERE` `CP_DMA` shader prefetches
 re-warm shader ISA lines displaced from the 4 MiB `GL2` by large matvec weight
-reads.
+reads. In parallel, **`d2_profile_isolated_persistent_shader_cache`** qualified
+Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated Mesa exclusive single-file database
+shader/pipeline caching (`MESA_DISK_CACHE_DATABASE=1`,
+`MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`) across a 5-boot lifecycle protocol on
+`n4b` (`0` instances / `0` files when disabled; `0` cross-profile hits under an
+alternate profile ID; **157 / 157** warm hits across 5 startup + 74 lazily
+compiled `ggml-vulkan` inference pipelines, cutting `R0_cold` prefill `4,989.2 ->
+4,180.8 ms` and standalone suite total `122,706.4 -> 121,623.1 ms` with **17 / 17**
+parity). Combining `D1B + D3B2 + D2` on `PS5-Vulkan-Inference`
+`cumulative-compute-gl2-cache` (`d03eaf7e…`, `profile_cache_id`:
+`cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11`, `scoped_driver_id`:
+`befa611ec46791b8bc7c31ac6b95ed8d`) as **`d3b2_d2_radv_compute_gl2_and_shader_cache`**
+preserved **17 / 17** exact greedy parity on both cold-populate (**119,646.3 ms**)
+and warm-restart runs, achieved **157 / 157 (100%)** warm pipeline cache hits
+(`misses = 0, puts_queued = 0`), lowered `R0_cold` prefill to **4,153.5 ms**
+(**-835.7 ms / -16.75%** vs `n4b`) and lifted `R0_cold` decode to **12.747 tok/s**
+(**+13.17%** vs `n4b`), maintained `R2`/`R4` exact-prefix decode at **24.630 /
+24.582 tok/s** (Cohort A mean **17.542**, warm-exact **21.202 tok/s**; Cohort B
+follow-up prefill **17,910.2 ms**, mean **15.159 tok/s**; `LP2` **25.77 tok/s**;
+`LP3`/`LP4` recovery **14.823 / 16.328 tok/s**), and reduced full 17-request
+suite total to **118,421.4 ms** (**-4,285.0 ms** vs `n4b`, **-64,747.6 ms /
+-35.35%** vs `0_baseline`).
 
 ## New results
 

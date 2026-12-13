@@ -3,12 +3,15 @@
 ## Source/profile selection and historical provenance
 
 The qualified application lineage selects PS5-Vulkan-Inference revision
-`50651b28f43cd46dbfe6024dfa7974f408a877de`, profile `cumulative-compute-gl2`
-(`archive_sha256`: `b00ffdba8c65568786f1098e3119e2649d94548464bec3b4e2f7acea65c2f06f`,
-extending `cumulative-gl2-mid-split` with
-`0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch`), with persistent
-shader/pipeline caches disabled while preserving all native compatibility,
-platform, and lossless cold-table archive members. See [current status](project-status.md)
+`d03eaf7e66a2595517e17b1b7bbc02823625d8b0`, profile `cumulative-compute-gl2-cache`
+(`archive_sha256`: `2ff760e96d7c90b1d420887d5b8c4fb99e1bb3036beb8c12ab0b49f90cb5e4d8`,
+extending `cumulative-compute-gl2` with
+`0001-ps5-isolate-persistent-cache-by-profile-id.patch`), pairing opt-in Blake3
+`RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline caching
+(`cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11`, while keeping un-scoped
+caches hard-disabled whenever `RADV_PS5_PROFILE_CACHE_ID` is unset) with full
+preservation of all native compatibility, platform, and lossless cold-table
+archive members. See [current status](project-status.md)
 and [architecture](architecture.md). Driver builds must retain their exact source,
 profile, application allocator integration and relink provenance.
 
