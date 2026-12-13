@@ -20,6 +20,7 @@ if str(ROOT / "tools") not in sys.path:
 from driver_inputs import validate_driver
 from driver_table_storage import audit_linked_storage
 from native_driver import overlay_cold_tables_archive
+from shader_storage import elf_objects
 
 DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11"
 
@@ -46,7 +47,7 @@ def _require_replace(text: str, old: str, new: str, label: str, count: int = 1) 
 def transform_candidate_entry(
     candidate_text: str,
     tail_text: str,
-    arm_name: str = "d3b2_d2_radv_compute_gl2_and_shader_cache",
+    arm_name: str = "s1b_ps5_q80_vec_and_matmul_id_active_col_cull",
     profile_cache_id: str = DEFAULT_PROFILE_CACHE_ID,
 ) -> str:
     """Transform the retained P1 validation entry into the persistent OpenAI API server entry."""
@@ -70,6 +71,7 @@ def transform_candidate_entry(
         "    std::uint64_t * puts_queued,",
         "    std::uint64_t * puts_done,",
         "    char scoped_id_out[33]);",
+        'extern "C" __attribute__((weak)) void qwen_ps5_shader_counts(std::uint64_t * counts, std::size_t capacity) noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -416,6 +418,7 @@ def build_link_command(
     cache_obj: Path | None = None,
     model_graph_obj: Path | None = None,
     driver_archive: Path | None = None,
+    ps5_shader_objects: tuple[Path, Path] | None = None,
 ) -> list[str]:
     """Construct the PS5 ld.lld link command preserving --wrap=llama_process and removing one-shot sampler wraps."""
     ld: list[str] = []
@@ -466,7 +469,337 @@ def build_link_command(
     for wrap_flag in ("--wrap=open", "--wrap=close", "--wrap=pread"):
         if wrap_flag not in ld:
             ld.insert(1, wrap_flag)
+    if ps5_shader_objects is not None:
+        if "--wrap=qwen_app_prepare_shader_code" not in ld:
+            ld.insert(1, "--wrap=qwen_app_prepare_shader_code")
+        for extra_obj in ps5_shader_objects:
+            ld.append(str(extra_obj))
     return ld
+
+
+def transform_mul_mm_active_col_cull(mul_mm_text: str) -> str:
+    """Guard non-COOPMAT MUL_MAT_ID shared-memory loads and dot_product_v2 VALU against inactive token columns (>= _ne1)."""
+    old_mm_loop = """#else
+        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+            // Load from shared into cache
+            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                [[unroll]] for (uint j = 0; j < TM; j++) {
+                #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];
+                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
+                #else
+                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                #endif
+                }
+            }
+
+            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
+                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
+                #else
+                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                #endif
+
+                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
+                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                        }
+                    }
+                }
+            }
+
+        }
+#endif"""
+    new_mm_loop = """#else
+#ifdef MUL_MAT_ID
+        if (warp_c * WN + tiwc * TN < _ne1) {
+#endif
+        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+            // Load from shared into cache
+            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                [[unroll]] for (uint j = 0; j < TM; j++) {
+                #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];
+                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
+                #else
+                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                #endif
+                }
+            }
+
+            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+#ifdef MUL_MAT_ID
+                    if (warp_c * WN + wsic * WSUBN + tiwc * TN + cc >= _ne1) {
+                        continue;
+                    }
+#endif
+                #if defined(DATA_A_F32) || defined(DATA_A_F16)
+                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
+                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
+                #else
+                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                #endif
+
+                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
+                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                        }
+                    }
+                }
+            }
+
+        }
+#ifdef MUL_MAT_ID
+        }
+#endif
+#endif"""
+    return _require_replace(mul_mm_text, old_mm_loop, new_mm_loop, "mul_mm_active_col_cull")
+
+
+def make_ps5_compute_shader_specs() -> list[tuple[str, str, dict[str, str], bool]]:
+    specs: list[tuple[str, str, dict[str, str], bool]] = []
+    for sub in (False, True):
+        base_name = "matmul_id_subgroup" if sub else "matmul_id"
+        for fp16, f16acc, dot2, sfx in (
+            (False, False, False, "_quant_f32_fp32"),
+            (True, False, False, "_quant_f32"),
+            (True, True, False, "_quant_f32_f16acc"),
+            (True, False, True, "_quant_f32_dot2"),
+            (True, True, True, "_quant_f32_dot2_f16acc"),
+        ):
+            d: dict[str, str] = {
+                "MUL_MAT_ID": "1",
+                "MULMAT_QUANT": "1",
+                "B_TYPE_SCALAR": "float",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "ACC_TYPE": "float16_t" if f16acc else "float",
+                "ACC_TYPEV2": "f16vec2" if f16acc else "vec2",
+                "ACC_TYPE_VEC4": "f16vec4" if f16acc else "vec4",
+                "LOAD_VEC_B": "8" if fp16 else "4",
+                "B_TYPE": "mat2x4" if fp16 else "vec4",
+                "FLOAT_TYPE": "float16_t" if fp16 else "float",
+                "FLOAT_TYPEV2": "f16vec2" if fp16 else "vec2",
+                "FLOAT_TYPEV4": "f16vec4" if fp16 else "vec4",
+                "FLOAT_TYPEV8": "f16mat2x4" if fp16 else "mat2x4",
+            }
+            if sub:
+                d["MUL_MAT_ID_USE_SUBGROUPS"] = "1"
+            if fp16:
+                d["FLOAT16"] = "1"
+            if f16acc:
+                d["ACC_TYPE_MAX"] = "float16_t(65504.0)"
+                d["ACC_F16"] = "1"
+            if dot2:
+                d["DOT2_F16"] = "1"
+            specs.append((base_name + sfx, "mul_mm_ps5.comp", d, not dot2))
+    specs.extend([
+        (
+            "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem",
+            "ps5_q8_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_Q8_0": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_q8_0_f16_f32_subgroup_no_shmem",
+            "ps5_q8_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_Q8_0": "1",
+                "B_TYPE": "float16_t",
+                "B_TYPEV2": "f16vec2",
+                "B_TYPEV4": "f16vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_id_q8_0_f32_f32_subgroup_no_shmem",
+            "ps5_q8_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "MUL_MAT_ID": "1",
+                "DATA_A_Q8_0": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+    ])
+    return specs
+
+
+def build_ps5_compute_shader_objects(
+    workspace: Path,
+    llama_src: Path,
+    app_inc: Path,
+    shader_locations_obj: Path,
+    out_dir: Path,
+    env: dict[str, str],
+) -> tuple[Path, Path]:
+    """Compile and SPIR-V-validate PS5 gfx1013 compute shaders into lease-verified PS5 ELF provider objects."""
+    import struct
+
+    glslc = workspace / "toolchain/shaderc-clang64/clang64/bin/glslc.exe"
+    spirv_val = workspace / "toolchain/msys-clang64/clang64/bin/spirv-val.exe"
+    llvm_bin = workspace / "toolchain/llvm-mingw-20261006-ucrt-x86_64/bin"
+    sdk = workspace / "toolchain/ps5-sdk-radv/ps5-payload-sdk/target/include"
+    vk_shaders = llama_src / "ggml/src/ggml-vulkan/vulkan-shaders"
+
+    spv_dir = out_dir / "ps5_shaders"
+    spv_dir.mkdir(parents=True, exist_ok=True)
+    mm_ps5 = transform_mul_mm_active_col_cull((vk_shaders / "mul_mm.comp").read_text(encoding="utf-8"))
+    (spv_dir / "mul_mm_ps5.comp").write_text(mm_ps5, encoding="utf-8", newline="\n")
+    shutil.copy2(app_inc / "ps5_q8_0_vec.comp", spv_dir / "ps5_q8_0_vec.comp")
+
+    syms = elf_objects(shader_locations_obj.read_bytes())
+    specs = make_ps5_compute_shader_specs()
+    asm = ['.section .rodata.qwen_ps5_compute_shaders,"a",@progbits']
+    hdr = [
+        "#pragma once",
+        f"#define QWEN_PS5_COMPUTE_SHADER_COUNT {len(specs)}u",
+        'extern "C" {',
+    ]
+    sources: list[tuple[str, bytes, str]] = []
+
+    for idx, (name, src_file, defines, use_opt) in enumerate(specs):
+        src_path = spv_dir / src_file
+        spv_path = spv_dir / f"{name}.spv"
+        cmd = [
+            str(glslc),
+            "-fshader-stage=compute",
+            "--target-env=vulkan1.2",
+            *(("-O",) if use_opt else ()),
+            f"-I{vk_shaders.as_posix()}",
+            *[f"-D{k}={v}" for k, v in defines.items()],
+            str(src_path),
+            "-o",
+            str(spv_path),
+        ]
+        rc = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        if rc.returncode != 0 or rc.stderr.strip():
+            raise RuntimeError(f"glslc failed for {name}: rc={rc.returncode}\n{rc.stderr}")
+        rv = subprocess.run(
+            [str(spirv_val), "--target-env", "vulkan1.2", str(spv_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        if rv.returncode != 0:
+            raise RuntimeError(f"spirv-val failed for {name}:\n{rv.stderr}")
+        raw = spv_path.read_bytes()
+        if len(raw) == 0 or len(raw) % 4 != 0:
+            raise RuntimeError(f"Invalid SPIR-V word alignment for {name}: {len(raw)}")
+        digest = hashlib.sha256(raw).digest()
+        magic, _, stored, decoded = struct.unpack("<8sQII", syms[name + "_data"])
+        if magic != b"QWSPVX01" or struct.unpack("<Q", syms[name + "_len"])[0] != stored:
+            raise RuntimeError(f"Unexpected external shader token layout for {name}")
+        sym = f"qwen_ps5_compute_shader_{idx}"
+        asm.extend([
+            ".p2align 2",
+            f".globl {sym}",
+            f".hidden {sym}",
+            f".type {sym},@object",
+            f"{sym}:",
+            f".incbin {json.dumps(spv_path.as_posix())}",
+            f".size {sym},.-{sym}",
+        ])
+        hdr.extend([
+            f"extern const unsigned char {name}_data[];",
+            f"extern const unsigned char {sym}[];",
+        ])
+        dname = f"{sym}_sha256"
+        sources.append((dname, digest, f"{{{name}_data,{stored}u,{decoded}u,{sym},{len(raw)}u,{dname}}}"))
+
+    hdr.append("}")
+    for dname, db, _ in sources:
+        hdr.append("static const unsigned char " + dname + "[32]={" + ",".join(map(str, db)) + "};")
+    hdr.append("static const qwen_app::FusedShaderSource qwen_ps5_compute_shader_sources[QWEN_PS5_COMPUTE_SHADER_COUNT]={")
+    hdr.append(",\n".join(row for _, _, row in sources))
+    hdr.append("};")
+    asm.append('.section .note.GNU-stack,"",@progbits')
+
+    (spv_dir / "ps5_compute_shader_assets.h").write_text("\n".join(hdr) + "\n", encoding="utf-8", newline="\n")
+    (spv_dir / "ps5_compute_shader_assets.S").write_text("\n".join(asm) + "\n", encoding="utf-8", newline="\n")
+
+    cc_base = ["--no-default-config", "--target=x86_64-sie-ps5"]
+    assets_obj = out_dir / "ps5_compute_shader_assets.o"
+    prov_obj = out_dir / "ps5_compute_shader_provider.o"
+
+    res_as = subprocess.run(
+        [str(llvm_bin / "clang.exe"), *cc_base, "-fPIC", "-c", str(spv_dir / "ps5_compute_shader_assets.S"), "-o", str(assets_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_as.returncode != 0:
+        raise RuntimeError(f"PS5 shader assets assembly failed ({res_as.returncode}):\n{res_as.stderr[-2000:]}")
+
+    res_pr = subprocess.run(
+        [
+            str(llvm_bin / "clang++.exe"),
+            *cc_base,
+            "-nostdinc++",
+            "-isystem",
+            str(sdk / "c++/v1"),
+            "-isystem",
+            str(sdk),
+            "-std=c++17",
+            "-fexceptions",
+            "-fcxx-exceptions",
+            "-femulated-tls",
+            "-fno-stack-protector",
+            "-fno-plt",
+            "-fPIC",
+            "-O2",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-I",
+            str(app_inc),
+            "-I",
+            str(llama_src / "vendor"),
+            "-I",
+            str(spv_dir),
+            "-c",
+            str(app_inc / "ps5_compute_shader_provider.cpp"),
+            "-o",
+            str(prov_obj),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_pr.returncode != 0:
+        raise RuntimeError(f"PS5 shader provider compile failed ({res_pr.returncode}):\n{res_pr.stderr[-2000:]}")
+    return prov_obj, assets_obj
 
 
 def transform_cache_direct_bundle_io(cache_text: str) -> str:
@@ -867,7 +1200,8 @@ def main() -> None:
     parser.add_argument("--cache-provenance", type=Path, default=None, help="Selected cache provenance directory (defaults to <provenance>/../../performance-20261102/selected-cache-original-overlay-object-65094)")
     parser.add_argument("--driver-root", type=Path, default=None, help="Optional pinned PS5-Vulkan-Inference checkout root")
     parser.add_argument("--driver-manifest", type=Path, default=None, help="Optional build_profile.py manifest.private.json for selected driver overlay")
-    parser.add_argument("--arm", default="d3b2_d2_radv_compute_gl2_and_shader_cache", help="Build arm identifier recorded in runtime status")
+    parser.add_argument("--driver-archive", type=Path, default=None, help="Optional pre-overlaid libvulkan-cold-tables.selected.a archive")
+    parser.add_argument("--arm", default="s1b_ps5_q80_vec_and_matmul_id_active_col_cull", help="Build arm identifier recorded in runtime status")
     args = parser.parse_args()
 
     prov = args.provenance.resolve()
@@ -1016,10 +1350,27 @@ def main() -> None:
     if miss_mg:
         raise RuntimeError(f"Model graph object missing required symbols: {sorted(miss_mg)}")
 
+    shader_loc_path = Path(
+        next(
+            item["path"]
+            for item in ret
+            if isinstance(item, dict) and Path(item.get("original_path", "")).name == "shader-locations.o"
+        )
+    )
+    ps5_shader_objs = build_ps5_compute_shader_objects(
+        workspace, llama_src, app_inc, shader_loc_path, out_dir, env
+    )
+
     driver_archive_override: Path | None = None
     changed_driver_members: list[str] = []
     if (args.driver_root is None) != (args.driver_manifest is None):
         raise ValueError("--driver-root and --driver-manifest must be supplied together")
+    if args.driver_archive is not None and args.driver_root is not None:
+        raise ValueError("--driver-archive cannot be combined with --driver-root/--driver-manifest")
+    if args.driver_archive is not None:
+        driver_archive_override = args.driver_archive.resolve()
+        if not driver_archive_override.is_file():
+            raise FileNotFoundError(f"Driver archive not found: {driver_archive_override}")
     if args.driver_root is not None and args.driver_manifest is not None:
         drv_root = args.driver_root.resolve()
         selected_drv = validate_driver(drv_root, args.driver_manifest, lock["ps5_vulkan_inference"])
@@ -1075,6 +1426,7 @@ def main() -> None:
         cache_obj=cache_obj,
         model_graph_obj=model_graph_obj,
         driver_archive=driver_archive_override,
+        ps5_shader_objects=ps5_shader_objs,
     )
     res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     if res_ld.returncode != 0:

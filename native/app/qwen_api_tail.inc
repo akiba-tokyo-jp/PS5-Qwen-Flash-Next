@@ -90,6 +90,19 @@
                 };
             }
             {
+                std::uint64_t ps5_sh[13]{};
+                if (qwen_ps5_shader_counts) {
+                    qwen_ps5_shader_counts(ps5_sh, 13);
+                }
+                std::uint64_t ps5_sh_total = 0;
+                for (auto v : ps5_sh) ps5_sh_total += v;
+                ex["ps5_compute_shaders"] = {
+                    {"matmul_id_quant_f32_f16acc", ps5_sh[2]},
+                    {"mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem", ps5_sh[10]},
+                    {"total_preparations", ps5_sh_total}
+                };
+            }
+            {
                 std::uint64_t ple_precast = 0, ple_joined = 0;
                 qwen_ple_fusion_stats(&ple_precast, &ple_joined);
                 ex["ple_fusion"] = {
