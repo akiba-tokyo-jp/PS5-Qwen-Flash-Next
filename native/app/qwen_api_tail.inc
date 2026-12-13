@@ -103,6 +103,35 @@
                 };
             }
             {
+                std::uint64_t ps[22]{};
+                if (qwen_post_submit_stats) {
+                    qwen_post_submit_stats(ps);
+                }
+                ex["m2b_fused_rank"] = {
+                    {"fused_router_graph_layers", qwen_m2b_fused_router_layer_count ? qwen_m2b_fused_router_layer_count() : 0u},
+                    {"flops_cap_resets", qwen_vk_flops_cap_reset_count ? qwen_vk_flops_cap_reset_count() : 0u},
+                    {"vk_graph_calls", ps[0] + ps[1]},
+                    {"vk_flop_splits", ps[6] + ps[7]},
+                    {"vk_node_cap_splits", ps[8] + ps[9]},
+                    {"vk_submit_batches", ps[10] + ps[11]},
+                    {"vk_max_batch_nodes", std::max(ps[12], ps[13])},
+                    {"vk_sync_calls", ps[20] + ps[21]}
+                };
+            }
+            {
+                std::uint64_t uf_calls = 0, uf_bytes = 0, ufb_calls = 0;
+                if (qwen_uma_read_stats) {
+                    qwen_uma_read_stats(&uf_calls, &uf_bytes, &ufb_calls);
+                }
+                ex["m2a_uma_sync"] = {
+                    {"fast_uma_reads", uf_calls},
+                    {"fast_uma_bytes", uf_bytes},
+                    {"fallback_staged_reads", ufb_calls},
+                    {"slot_map_uploads", qwen_app::scheduler_slot_map_counts[1]},
+                    {"slot_map_reuses", qwen_app::scheduler_slot_map_counts[2]}
+                };
+            }
+            {
                 std::uint64_t ple_precast = 0, ple_joined = 0;
                 qwen_ple_fusion_stats(&ple_precast, &ple_joined);
                 ex["ple_fusion"] = {
@@ -241,6 +270,9 @@
                 if (job->cancelled.load() || job->disconnected.load()) {
                     stopped_cancel = true;
                     break;
+                }
+                if (qwen_reset_vk_serialized_flops_cap) {
+                    qwen_reset_vk_serialized_flops_cap();
                 }
                 const auto tok = engine->next();
                 qwen_app_protection_commit();

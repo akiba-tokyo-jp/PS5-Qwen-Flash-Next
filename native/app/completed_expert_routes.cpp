@@ -170,3 +170,39 @@ extern "C" void __wrap_ggml_backend_synchronize(ggml_backend_t backend) {
     ++observer->used;observer->ids=nullptr;observer->backend=nullptr;observer->get_returned=false;
     }catch(const qwen_app::ExpertRouteCaptureError&){return;}
 }
+
+extern "C" bool qwen_completed_routes_is_active() noexcept {
+    return observer_active.load(std::memory_order_acquire);
+}
+
+namespace {
+std::atomic<bool> g_m2b_route_event_latched{false};
+std::atomic<std::uint64_t> g_m2b_fused_router_layers{0};
+} // namespace
+
+#if defined(__ELF__) || defined(QWEN_TEST_ROUTE_EVENT_LATCH)
+extern "C" void __real_qwen_app_route_begin(unsigned);
+extern "C" void __real_qwen_app_routing_event_begin();
+
+extern "C" void __wrap_qwen_app_route_begin(unsigned bits) {
+    g_m2b_route_event_latched.store(false, std::memory_order_release);
+    __real_qwen_app_route_begin(bits);
+}
+
+extern "C" void __wrap_qwen_app_routing_event_begin() {
+    __real_qwen_app_routing_event_begin();
+    g_m2b_route_event_latched.store(true, std::memory_order_release);
+}
+#endif
+
+extern "C" bool qwen_app_route_event_is_latched() noexcept {
+    return g_m2b_route_event_latched.load(std::memory_order_acquire);
+}
+
+extern "C" void qwen_m2b_note_fused_router_layer() noexcept {
+    g_m2b_fused_router_layers.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" std::uint64_t qwen_m2b_fused_router_layer_count() noexcept {
+    return g_m2b_fused_router_layers.load(std::memory_order_relaxed);
+}

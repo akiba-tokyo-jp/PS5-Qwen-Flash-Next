@@ -12,6 +12,17 @@
 #include <vector>
 #include "vk_prefill_pipeline.h"
 
+#if defined(__ELF__)
+extern "C" __attribute__((weak)) void qwen_register_vk_backend_for_uma_read(ggml_backend_t) noexcept;
+inline void qwen_try_register_vk_backend_for_uma_read(ggml_backend_t backend) noexcept {
+    if (qwen_register_vk_backend_for_uma_read) {
+        qwen_register_vk_backend_for_uma_read(backend);
+    }
+}
+#else
+inline void qwen_try_register_vk_backend_for_uma_read(ggml_backend_t) noexcept {}
+#endif
+
 namespace qwen_app {
 class SchedulerSlotMaps;
 inline SchedulerSlotMaps * scheduler_slot_map_owner = nullptr;
@@ -52,6 +63,7 @@ public:
         if (const char * bname = ggml_backend_name(backend_);
             bname && std::strncmp(bname, "Vulkan", 6) == 0) {
             try_bind_vk_serialize_flag(backend_);
+            qwen_try_register_vk_backend_for_uma_read(backend_);
         }
         for (auto * source : sources_) need(!source || (geometry(source) && source->data),
                                            "Complete owned CPU slot-map source required");
@@ -126,7 +138,8 @@ public:
         ++scheduler_slot_map_counts[0]; ++scheduler_slot_map_counts[9];
         const bool same = valid_[layer] && !std::memcmp(values, sent_[layer].data(), experts * sizeof(*values));
         if (!scheduler_slot_map_reuse.load(std::memory_order_relaxed) || !same) {
-            ggml_backend_tensor_set_async(backend_, destination, values, 0, experts * sizeof(*values));
+            ggml_backend_synchronize(backend_);
+            ggml_backend_tensor_set(destination, values, 0, experts * sizeof(*values));
             std::memcpy(sent_[layer].data(), values, experts * sizeof(*values)); valid_[layer] = true;
             ++scheduler_slot_map_counts[1]; scheduler_slot_map_counts[4] += experts * sizeof(*values);
         } else {

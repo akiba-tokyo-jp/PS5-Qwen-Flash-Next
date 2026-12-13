@@ -10,8 +10,9 @@ Experimental **Qwen3.8-Flash-Next** inference on a single **PlayStation 5** usin
 
 Learned inference runs natively on the console via a pinned `llama.cpp`/GGML Vulkan backend and PS5 RADV driver; the host PC prepares quantized weights, builds the SELF executable, and runs verification suites. Model weights, native binaries, SDKs, and private provenance inputs are supplied separately, and committed console execution/deployment flags in [`config/development.json`](config/development.json) remain disabled. Start with the [documentation guide](docs/README.md).
 
-### Key Optimizations (`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`)
+### Key Optimizations (`m2b2_zero_split_exact_gpu_router`)
 
+* **Zero-submit UMA MoE synchronization & 0-ULP single-split GPU decode router** (`native/app/uma_stream_read.h`, `native/app/completed_expert_routes.cpp`, `native/app/scheduler_slot_maps.h`, `tools/build_openai_api_server.py`): eliminates 97–145 redundant `vkQueueSubmit + waitForFences` staging round-trips per decode token via idle-GPU 32-byte-aligned AVX2 `_mm256_stream_load_si256` (`VMOVNTDQA`) non-temporal UMA cache-line burst reads + synchronous `sel` / `slot_map` UMA transfers (`M2A`, `115,338.1 ms`, `-1,964.6 ms` vs `S1B`), elides all 48 per-token unlatched identity CPU `qwen_cache_rank` scheduler splits (`97 -> 49` GPU splits/token, `-26,708` graph splits across the 17-request suite) via a zero-cost `ggml_view_2d` alias preserving bit-identical 0-ULP GPU `soft_max_f32 -> argsort_f32 -> div_f32` router reductions, and resets `vk_ctx->last_total_flops = 0` across serialized decode split boundaries so merged ~100-node decode layer splits execute in 1 unbroken command buffer instead of shattering into ~480 FLOP-capped sub-submits/token — lifting exact-prefix decode `R2`/`R4` to **27.932 / 27.739 tok/s**, single-turn mean / warm-exact decode to **19.363 / 23.747 tok/s**, multi-turn mean decode to **16.488 tok/s**, and cutting 17-request suite total by another **`-3,293.5 ms`** vs `S1B` (**`-4,412.2 ms`** vs `D3B2+D2`) to **`114,009.3 ms`** with **17/17** exact greedy parity.
 * **PS5 `gfx1013` sparse-tile `matmul_id` active-column culling & Wave64 `Q8_0` compute shaders** (`native/app/ps5_q8_0_vec.comp`, `native/app/ps5_compute_shader_provider.cpp`, `tools/build_openai_api_server.py`): guards non-`COOPMAT` `MUL_MAT_ID` shared-memory loads and `dot_product_v2` VALU loops in `mul_mm.comp` (`matmul_id_quant_f32_f16acc`) against inactive token columns (`>= _ne1`, skipping ~85–95% of wasted inner-loop LDS reads/VALU during 32-token MoE prefill where 6 routed experts across 512 average ~1.4 tokens/expert vs `BN=32..64` tiles) and replaces dense trunk/shared-expert/LM-head `Q8_0` `mul_mat_vec` with a uniform-Wave64 single-tail kernel, accelerating all 15 non-zero prefills (`LP2` `29,534.7 -> 29,053.5 ms` / **26.19 tok/s**, multi-turn follow-up `17,910.2 -> 17,662.0 ms`) and cutting 17-request suite total by **`-1,118.7 ms`** (`118,421.4 -> 117,302.7 ms`) with **17/17** exact greedy parity.
 * **Non-graphics compute queue CB/DB EOP wait elision & barrier `GL2` retention** (`cumulative-compute-gl2-cache`): detects non-graphics compute/transfer queues (`queue_family_index != 0` mapped onto `RADV_QUEUE_GENERAL` on PS5) to omit ~2,000 per-token unreachable 16-RB CB/DB metadata flushes, `CACHE_FLUSH_AND_INV_TS_EVENT` DRAM EOP polling stalls, and 4 MiB shared `GL2` wipes across GPU-internal compute barriers (lifting exact-prefix decode `R2`/`R4` to **24.534 / 24.747 tok/s**), on top of `cumulative-gl2-mid-split` light `BOTTOM_OF_PIPE_TS` completion `GCR` + mid-chain preamble `GL2` retention.
 * **Blake3 profile-isolated persistent shader/pipeline cache** (`RADV_PS5_PROFILE_CACHE_ID`, `MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`): derives profile-scoped `disk_cache` and `VkPipelineCache` UUIDs (`befa611ec46791b8bc7c31ac6b95ed8d` for `cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11`, `0` cross-profile hits), achieving **157/157 (100%)** warm restart pipeline hits and cutting first-request `R0_cold` prefill/TTFT from `4,989.2 ms` to **`4,153.5 ms` (`-835.7 ms` / `-16.75%`)** while keeping un-scoped caches disabled when `shader_cache_enabled: false`.
@@ -31,14 +32,14 @@ Full stage-by-stage benchmark history and excluded candidates are recorded in [p
 
 | Workload regime | Prompt / reuse | Prefill | Decode rate / suite total |
 | --- | --- | ---: | ---: |
-| Cold application cache (`R0_cold`, warm shader cache) | 67 tok (0 reused) | **4,117.7 ms** (-17.47% vs `N4B`) | **12.710 tok/s** |
-| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,908.7 / 10,229.9 ms** | **15.106 / 13.729 tok/s** |
-| Exact-prefix hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **17.4 / 19.6 ms** | **24.534 / 24.747 tok/s** |
-| Shared-prefix hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **1,994.3 ms** | **14.398 tok/s** |
-| Single-turn mean / warm-exact mean | 6 single-turn cases | — | **17.537 / 21.239 tok/s** |
-| Interleaved 2-session multi-turn (6 turns) | 876 / 1,344 follow-up tok reused | **17,662.0 ms** (-59.69%) | **15.161 tok/s** |
-| 761-token long prefill (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok -> 49 / 50 tok | **29,053.5 ms** (**26.19 tok/s**) | **14.858 / 16.308 tok/s** |
-| Full 17-request HTTP suite total (warm shader cache) | 17 requests | — | **117,302.7 ms** (**-35.96%** vs `183,169.0 ms`; **`-1,118.7 ms`** vs `D3B2+D2`) |
+| Cold application cache (`R0_cold`, warm shader cache) | 67 tok (0 reused) | **4,073.6 ms** (-18.35% vs `N4B`) | **13.729 tok/s** |
+| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,883.9 / 10,209.9 ms** | **16.391 / 14.814 tok/s** |
+| Exact-prefix hit (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **19.4 / 20.2 ms** | **27.932 / 27.739 tok/s** |
+| Shared-prefix hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **1,975.4 ms** | **15.571 tok/s** |
+| Single-turn mean / warm-exact mean | 6 single-turn cases | — | **19.363 / 23.747 tok/s** |
+| Interleaved 2-session multi-turn (6 turns) | 876 / 1,344 follow-up tok reused | **17,598.7 ms** (-59.83%) | **16.488 tok/s** |
+| 761-token long prefill (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok -> 49 / 50 tok | **28,976.2 ms** (**26.26 tok/s**) | **16.074 / 17.866 tok/s** |
+| Full 17-request HTTP suite total (warm shader cache) | 17 requests | — | **114,009.3 ms** (**-37.76%** vs `183,169.0 ms`; **`-4,412.2 ms`** vs `D3B2+D2`) |
 
 #### Underlying R1 + P1 engine baseline (`2026-11-02`, pre-OpenAI server)
 
@@ -106,8 +107,9 @@ Project-authored code is [MIT licensed](LICENSE); model weights follow separate 
 
 NVMe SSDからのMoE Expertストリーミングと共有メモリ上の3,712スロット常駐キャッシュを組み合わせ、PS5本体上の `llama.cpp`/GGML VulkanバックエンドおよびPS5 RADVドライバで推論を実行します。モデル重み・実行バイナリ・SDK・非公開provenance入力は本リポジトリに含まれず、[`config/development.json`](config/development.json) の実機実行・デプロイフラグは無効のまま維持されています。詳細は [ドキュメント案内](docs/README.md) を参照してください。
 
-### 主な最適化構成（`s1b_ps5_q80_vec_and_matmul_id_active_col_cull`）
+### 主な最適化構成（`m2b2_zero_split_exact_gpu_router`）
 
+* **ゼロSubmit UMA MoE同期＆0-ULP単一Split GPU Decodeルーター**（`native/app/uma_stream_read.h`, `native/app/completed_expert_routes.cpp`, `native/app/scheduler_slot_maps.h`, `tools/build_openai_api_server.py`）：GPU完了後の32B境界AVX2 `_mm256_stream_load_si256`（`VMOVNTDQA`）非時間的UMAキャッシュラインバースト読み出しおよび `sel`／`slot_map` の直接UMA転送により1トークンあたり97〜145回の `vkQueueSubmit + waitForFences` ステージング往復を除去（`M2A` `115,338.1 ms`、`S1B` 比 `-1,964.6 ms`）し、さらにラッチ未発火時に恒等写像となる48層すべてのCPU `qwen_cache_rank` グラフ分割をゼロコスト `ggml_view_2d` エイリアスに置換（`97 -> 49` GPU splits/token、スイート全体で `-26,708` 回のCPU↔GPU分割と `ffn_moe_probs` 読み戻しを削減しつつGPU側の0-ULP `soft_max_f32 -> argsort_f32 -> div_f32` 演算を完全維持）したうえで、直列Decode分割境界の `vk_ctx->last_total_flops = 0` リセットにより約100ノードの層グラフがFLOP上限で約480回へ細分化される歴史的ボトルネックを解消。**17/17 Greedyトークン完全一致**のままExact-prefix Decode `R2`/`R4` を **27.932 / 27.739 tok/s**、単発平均／Warm・Exact平均を **19.363 / 23.747 tok/s**、マルチターン平均を **16.488 tok/s** へ引き上げ、スイート総時間を `S1B` 比 **`-3,293.5 ms`**（`D3B2+D2` 比 **`-4,412.2 ms`**）短縮して **114,009.3 ms** を達成。
 * **PS5 `gfx1013` 疎タイル `matmul_id` 非アクティブ列カリング＆Wave64 `Q8_0` コンピュートシェーダ**（`native/app/ps5_q8_0_vec.comp`, `native/app/ps5_compute_shader_provider.cpp`, `tools/build_openai_api_server.py`）：32トークンMoE Prefill（512 Expert中6選択・1 Expert平均約1.4トークンに対し `BN=32..64` タイル）で非 `COOPMAT` パスの非アクティブ列（`>= _ne1`）が実行していた無駄なLDS読み出しと `dot_product_v2` VALU演算の85〜95%をスキップし、さらにTrunk／共有Expert／LMヘッド向け `Q8_0` `mul_mat_vec` を均一Wave64ループ化することで全15件の非ゼロPrefillを高速化（`LP2` `29,534.7 -> 29,053.5 ms` / **26.19 tok/s**、マルチターン追従Prefill `17,910.2 -> 17,662.0 ms`、**17/17一致**のままスイート総時間を **`-1,118.7 ms`** 短縮して **117,302.7 ms** を達成）。
 * **非グラフィックスComputeキュー CB/DB EOP待機省略＆バリア間 `GL2` 保持**（`cumulative-compute-gl2-cache`）：PS5で `RADV_QUEUE_GENERAL` にマップされる非グラフィックスComputeキュー（`queue_family_index != 0`）を正確に判定し、トークンあたり約2,000回発生していた不要な16-RB CB/DBメタデータフラッシュ・`CACHE_FLUSH_AND_INV_TS_EVENT` DRAM EOPポーリング待機・4 MiB共有 `GL2` 全破棄を除去（Exact-prefix Decode `R2`/`R4` **24.534 / 24.747 tok/s**、`cumulative-gl2-mid-split` の軽量 `BOTTOM_OF_PIPE_TS` 完了 `GCR` ＋中間プリアンブル `GL2` 保持を含む）。
 * **Blake3 プロファイル分離型永続シェーダ／パイプラインキャッシュ**（`RADV_PS5_PROFILE_CACHE_ID`、`MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`）：ロック済みドライバプロファイルID（`cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11` -> `scoped_driver_id: befa611ec46791b8bc7c31ac6b95ed8d`）から `disk_cache` と `VkPipelineCache` UUIDを分離導出（異プロファイル衝突0件）し、ウォーム再起動時に **157/157（100%）** ヒットを達成して初回 `R0_cold` Prefill/TTFTを `4,989.2 ms` -> **`4,153.5 ms`（`-835.7 ms` / `-16.75%`）** へ短縮（`shader_cache_enabled: false` 指定時は完全無効化）。
@@ -127,14 +129,14 @@ PS5実機1台における17リクエストHTTPベンチマーク（基準 `2_pre
 
 | ワークロード条件 | プロンプト / 再利用トークン | Prefill 時間 | Decode 速度 / スイート総時間 |
 | --- | --- | ---: | ---: |
-| Cold（起動直後・空Expertキャッシュ／ウォームシェーダキャッシュ `R0_cold`） | 67 tok（再利用 0） | **4,117.7 ms**（`N4B` 比 **-17.47%**） | **12.710 tok/s** |
-| Retained（Expert保持・新規質問 `R1` / `R3_long`） | 44 / 246 tok（再利用 0） | **1,908.7 / 10,229.9 ms** | **15.106 / 13.729 tok/s** |
-| Exact-prefix ヒット（`R2` / `R4_long`） | 44 / 246 tok（100% 再利用） | **17.4 / 19.6 ms** | **24.534 / 24.747 tok/s** |
-| Shared-prefix ヒット（`R5_long_shared_prefix`） | 241 tok（192 再利用） | **1,994.3 ms** | **14.398 tok/s** |
-| 単発6条件 平均 / Warm・Exact 平均 | 単発 6 ケース | — | **17.537 / 21.239 tok/s** |
-| 2セッション交互マルチターン（計6ターン） | 追従 876 / 1,344 tok 再利用 | **17,662.0 ms**（-59.69%） | **15.161 tok/s** |
-| 761トークン長文Prefill（`LP2`）＆ 回復（`LP3` / `LP4`） | 761 tok -> 49 / 50 tok | **29,053.5 ms**（**26.19 tok/s**） | **14.858 / 16.308 tok/s** |
-| 17リクエスト HTTPスイート総実行時間（ウォームキャッシュ） | 全 17 リクエスト | — | **117,302.7 ms**（初期 `183,169.0 ms` 比 **-35.96%**、`D3B2+D2` 比 **`-1,118.7 ms`**） |
+| Cold（起動直後・空Expertキャッシュ／ウォームシェーダキャッシュ `R0_cold`） | 67 tok（再利用 0） | **4,073.6 ms**（`N4B` 比 **-18.35%**） | **13.729 tok/s** |
+| Retained（Expert保持・新規質問 `R1` / `R3_long`） | 44 / 246 tok（再利用 0） | **1,883.9 / 10,209.9 ms** | **16.391 / 14.814 tok/s** |
+| Exact-prefix ヒット（`R2` / `R4_long`） | 44 / 246 tok（100% 再利用） | **19.4 / 20.2 ms** | **27.932 / 27.739 tok/s** |
+| Shared-prefix ヒット（`R5_long_shared_prefix`） | 241 tok（192 再利用） | **1,975.4 ms** | **15.571 tok/s** |
+| 単発6条件 平均 / Warm・Exact 平均 | 単発 6 ケース | — | **19.363 / 23.747 tok/s** |
+| 2セッション交互マルチターン（計6ターン） | 追従 876 / 1,344 tok 再利用 | **17,598.7 ms**（-59.83%） | **16.488 tok/s** |
+| 761トークン長文Prefill（`LP2`）＆ 回復（`LP3` / `LP4`） | 761 tok -> 49 / 50 tok | **28,976.2 ms**（**26.26 tok/s**） | **16.074 / 17.866 tok/s** |
+| 17リクエスト HTTPスイート総実行時間（ウォームキャッシュ） | 全 17 リクエスト | — | **114,009.3 ms**（初期 `183,169.0 ms` 比 **-37.76%**、`D3B2+D2` 比 **`-4,412.2 ms`**） |
 
 #### 基盤エンジン基準値 `R1 + P1`（`2026-11-02`、OpenAIサーバー統合前）
 
