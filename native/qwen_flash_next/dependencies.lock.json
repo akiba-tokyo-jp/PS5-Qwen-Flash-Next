@@ -16,16 +16,24 @@
   },
   "ps5_vulkan_inference": {
     "repository": "akiba-tokyo-jp/PS5-Vulkan-Inference",
-    "revision": "9b7c45d8f00c95344a3050351290eae2a471e8f6",
-    "profile": "cumulative-gl2-mid-split",
-    "archive_sha256": "504bfe97ed27093bc298dbc4fe0f345d01dd09ae22931c6bbeefa6b2e5ea1978",
+    "revision": "50651b28f43cd46dbfe6024dfa7974f408a877de",
+    "profile": "cumulative-compute-gl2",
+    "archive_sha256": "b00ffdba8c65568786f1098e3119e2649d94548464bec3b4e2f7acea65c2f06f",
     "capture_isa": false,
     "persistent_caches_enabled": false,
     "profile_scoped_cache_isolation_supported": false,
     "mesa_revision": "1ba9874f478657ccf6da72ce55f0260164cc0bd0",
     "base_archive_sha256": "149ad31788c0c8bc78de971f0f95b931832f3db94eafda38b28bdf2aff1218fa",
-    "profile_manifest_sha256": "4f8122d3b319c8b2e6663c0b0bd2eb5a502751266e40b19e787e234028ddf771",
+    "profile_manifest_sha256": "6a07eebc8ce61bd6cb33e806af5a06b533c5f3ef233d4ceefcb2448f7e82d805",
     "changed_members": [
+      [
+        "meta_radv_meta_buffer.c.o",
+        0
+      ],
+      [
+        "radv_cmd_buffer.c.o",
+        0
+      ],
       [
         "radv_queue.c.o",
         0
@@ -59,12 +67,16 @@
       {
         "name": "0001-ps5-retain-mid-split-gl2-and-light-eop.patch",
         "sha256": "185aad865ee2116e6aecf42664401d068af3e258ea5d306bb2bbf5ad98ce4bdf"
+      },
+      {
+        "name": "0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch",
+        "sha256": "c15e1678285009297d3055a43b80e79a08a73277d40ce94726a741b3964b5d48"
       }
     ],
     "source_files": [
       {
         "path": "driver/mesa/build_profile.py",
-        "sha256": "beac0d1f504fea56a700b68cecc870c9a040c4eee05fe3547918a1cd9635c902"
+        "sha256": "0ebd18737c7df149244b818a9e46fc2bc12130105f16ad560cdf0be035fc4a7d"
       },
       {
         "path": "driver/mesa/build_members.py",
@@ -76,7 +88,7 @@
       },
       {
         "path": "docs/driver_integration_contract.md",
-        "sha256": "794495666a7c9d8b6753d4bedecd7b8bc039e2aeabcc98f4ba2987fbb6bd11aa"
+        "sha256": "efb2108fece6c3320afd4b9c423cf8575cce1d0faeb5c147e4765caec09ba609"
       },
       {
         "path": "tooling/native/app_crt.cpp",
@@ -101,6 +113,10 @@
       {
         "path": "driver/mesa/patches/0001-ps5-retain-mid-split-gl2-and-light-eop.patch",
         "sha256": "185aad865ee2116e6aecf42664401d068af3e258ea5d306bb2bbf5ad98ce4bdf"
+      },
+      {
+        "path": "driver/mesa/patches/0001-ps5-elide-non-gfx-compute-cb-db-and-gl2-barriers.patch",
+        "sha256": "c15e1678285009297d3055a43b80e79a08a73277d40ce94726a741b3964b5d48"
       }
     ]
   },

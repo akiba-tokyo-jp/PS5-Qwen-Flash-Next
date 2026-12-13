@@ -2,11 +2,12 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`d1b_radv_mid_split_gl2_retention`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
-`n4b_ple_precast_and_joined_kv_fusion` + `d1b_radv_mid_split_gl2_retention`). Results come from bounded native validation and
+`n4b_ple_precast_and_joined_kv_fusion` + `d1b_radv_mid_split_gl2_retention` +
+`d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -154,8 +155,11 @@ and PLE fusion) extensions:
 | `n3b_k4_expert_routing_screen` | 0 / 17 | 14.287 / 16.836 tok/s | 13,194.5 ms / 12.324 tok/s | 33.99 tok/s / 31,965.7 MB | 9.818 / 12.322 tok/s | 117,019.5 ms | Rejected |
 | `n4a_elide_unused_rs_rollback_copies` | **17 / 17** | 15.867 / 18.987 tok/s | 18,057.3 ms / 14.114 tok/s | 25.71 tok/s / 50,394.6 MB | 13.817 / 15.098 tok/s | 122,717.5 ms | Extended in N4B |
 | `n4b_ple_precast_and_joined_kv_fusion` | **17 / 17** | 15.897 / 19.053 tok/s | 18,092.8 ms / 14.131 tok/s | 25.70 tok/s / 50,394.6 MB | 13.828 / 15.173 tok/s | 122,706.4 ms | Adopted (Phase N4B) |
-| `d1_radv_light_eop_and_icache` | **17 / 17** | 16.068 / 19.293 tok/s | 18,064.7 ms / 14.277 tok/s | 25.73 tok/s / 50,394.6 MB | 13.978 / 15.329 tok/s | 122,367.6 ms | Extended in D1B |
-| `d1b_radv_mid_split_gl2_retention` | **17 / 17** | **16.182 / 19.442 tok/s** | **18,049.6 ms** / **14.354 tok/s** | **25.74 tok/s** / 50,394.6 MB | **14.037 / 15.421 tok/s** | **122,247.0 ms** | **Adopted (Phase D1B)** |
+| `d1_radv_light_eop_and_icache` | **17 / 17** | 16.026 / 19.199 tok/s | 18,064.7 ms / 14.296 tok/s | 25.73 tok/s / 50,394.6 MB | 14.039 / 15.337 tok/s | 122,367.6 ms | Extended in D1B |
+| `d1b_radv_mid_split_gl2_retention` | **17 / 17** | 16.098 / 19.373 tok/s | 18,058.6 ms / 14.284 tok/s | 25.72 tok/s / 50,394.6 MB | 13.949 / 15.369 tok/s | 122,247.0 ms | Adopted (Phase D1B) |
+| `d3a_radv_compute_barrier_gl2_retention` | 17 / 17 | 16.099 / 19.333 tok/s | 18,062.1 ms / 14.206 tok/s | 25.71 tok/s / 50,394.6 MB | 13.931 / 15.278 tok/s | 122,305.0 ms | Superseded by D3B2 |
+| `d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision` | **17 / 17** | **17.354 / 21.179 tok/s** | **17,947.7 ms** / **15.188 tok/s** | **25.83 tok/s** / 50,394.6 MB | **14.815 / 16.335 tok/s** | **119,476.8 ms** | **Adopted (Phase D3B2)** |
+| `d3c_radv_dedup_compute_l2_prefetch` | 17 / 17 | 17.285 / 21.097 tok/s | 17,981.0 ms / 15.038 tok/s | 25.86 tok/s / 50,394.6 MB | 14.790 / 16.289 tok/s | 119,668.4 ms | Rejected (neutral) |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -319,7 +323,27 @@ added an ABI-preserving per-queue `mid_chain_preamble_cs` retaining shared `GL2`
 mid-chain submissions, lowering 17-case suite total to **122,247.0 ms**
 (**-459.4 ms** vs `n4b`, **-60,922.0 ms / -33.26%** vs `0_baseline`) with
 **17 / 17** exact greedy parity and exact-prefix decode `R2`/`R4` at **22.250 /
-22.169 tok/s**.
+22.169 tok/s**. Phase D3 then evaluated three RDNA2/RADV compute-barrier and
+shader-prefetch trials on top of `d1b`: `d3a_radv_compute_barrier_gl2_retention`
+(**17 / 17**, **122,305.0 ms**) confirmed that `cmd_buffer->qf == RADV_QUEUE_COMPUTE`
+alone was a no-op because PS5 `num_compute_queues_on_gfx = 4` maps non-graphics
+`queue_family_index == 1` onto `RADV_QUEUE_GENERAL`; **`d3b2_radv_non_gfx_compute_cb_db_and_gl2_elision`**
+(`PS5-Vulkan-Inference` `cumulative-compute-gl2`, `50651b28…`) introduced
+`radv_cmd_buffer_is_non_graphics_compute()` to elide ~2,000 per-token CB/DB
+metadata flushes, `CACHE_FLUSH_AND_INV_TS_EVENT` DRAM EOP polling waits, and
+4 MiB shared `GL2` wipes on GPU-internal buffer barriers while honoring
+`HOST_WRITE` `INV_L2`, `HOST_READ` `WB_L2`, and non-MEC `<4 KiB` `PKT3_WRITE_DATA`
+(`MEM_GRBM`) L2 fencing, improving **17 / 17** benchmark rows with **17 / 17**
+exact greedy parity, lifting `R2` / `R4` exact-prefix decode to **24.420 /
+24.680 tok/s** (**+12.0% / +13.0%** vs `n4b`), Cohort A mean / warm-exact decode
+to **17.354 / 21.179 tok/s**, Cohort B mean decode to **15.188 tok/s**, 761-tok
+`LP2` prefill to **29,460.3 ms (25.83 tok/s)**, `LP3`/`LP4` recovery to **14.815 /
+16.335 tok/s**, and lowering suite total by **-2,770.2 ms** vs `d1b` to
+**119,476.8 ms** (**-63,692.2 ms / -34.77%** vs `0_baseline`); and
+`d3c_radv_dedup_compute_l2_prefetch` (**17 / 17**, **119,668.4 ms**, **+191.6 ms**
+vs `d3b2`) was excluded because async `DST_NOWHERE` `CP_DMA` shader prefetches
+re-warm shader ISA lines displaced from the 4 MiB `GL2` by large matvec weight
+reads.
 
 ## New results
 
