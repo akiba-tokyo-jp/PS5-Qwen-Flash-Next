@@ -12,12 +12,25 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #if defined(__PROSPERO__) || defined(__ORBIS__) || __has_include(<ps5platform/kernel.h>)
 #define QWEN_API_HAS_PS5_DIRECT_MEMORY 1
@@ -178,6 +191,7 @@ struct PrefixSlot {
     bool valid = false;
     bool has_logits = false;
     bool canonical_32 = false;
+    bool ssd_persisted = false;
     std::uint8_t kind = 0; // 1=shared_prefix, 2=full_prompt, 3=turn_end
     std::uint64_t last_used = 0;
     std::vector<llama_token> tokens;
@@ -192,6 +206,7 @@ struct PrefixSlot {
         valid = false;
         has_logits = false;
         canonical_32 = false;
+        ssd_persisted = false;
         kind = 0;
         last_used = 0;
         tokens.clear();
@@ -220,6 +235,11 @@ struct PrefixCacheStats {
     std::uint32_t last_hit_kind = 0; // 0=miss, 1=shared_prefix, 2=exact, 3=turn_end
     double last_restore_ms = 0.0;
     double last_capture_ms = 0.0;
+    std::uint64_t ssd_hits = 0;
+    std::uint64_t ssd_saves = 0;
+    std::uint64_t ssd_indexed_entries = 0;
+    double last_ssd_load_ms = 0.0;
+    double last_ssd_save_ms = 0.0;
 };
 
 } // namespace qwen_api_opt
@@ -292,6 +312,435 @@ struct PrefixCacheHelper {
     int active_full_idx_ = -1;
     int active_turn_idx_ = -1;
 
+    static constexpr std::size_t kMaxSsdSlots = 12;
+
+    struct SsdPrefixFileHeader {
+        char magic[8];
+        std::uint32_t version;
+        std::uint8_t kind;
+        std::uint8_t has_logits;
+        std::uint8_t canonical_32;
+        std::uint8_t reserved0;
+        std::uint32_t n_ctx;
+        std::uint32_t canon_chunk;
+        std::int32_t min_pos;
+        std::int32_t max_pos;
+        std::uint32_t token_count;
+        std::uint32_t logits_count;
+        std::uint64_t state_size;
+        std::uint64_t last_used;
+        std::uint64_t meta_checksum;
+        std::uint64_t state_checksum;
+    };
+
+    struct SsdIndexEntry {
+        bool valid = false;
+        bool has_logits = false;
+        bool canonical_32 = false;
+        std::uint8_t kind = 0;
+        std::uint64_t last_used = 0;
+        llama_pos min_pos = -1;
+        llama_pos max_pos = -1;
+        std::size_t state_size = 0;
+        std::size_t logits_count = 0;
+        std::uint64_t state_checksum = 0;
+        std::vector<llama_token> tokens;
+    };
+
+    bool ssd_enabled_ = false;
+    bool ssd_spill_on_evict_ = false;
+    std::string ssd_dir_;
+    std::uint32_t ssd_n_ctx_ = 0;
+    std::uint32_t ssd_canon_chunk_ = 128;
+    std::array<SsdIndexEntry, kMaxSsdSlots> ssd_index_{};
+
+    static void set_engine_prefill_tokens(LlamaEngine & engine, std::uint32_t width) noexcept {
+        if (width >= 1) engine.prefill_tokens_ = width;
+    }
+
+    static std::uint64_t fnv1a64_bytes(const void * data, std::size_t len,
+                                       std::uint64_t seed = 14695981039346656037ULL) noexcept {
+        std::uint64_t h = seed;
+        const auto * p = static_cast<const std::uint8_t *>(data);
+        for (std::size_t i = 0; i < len; ++i) {
+            h ^= static_cast<std::uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    static std::uint64_t sample_state_checksum(const std::uint8_t * state_ptr, std::size_t state_sz,
+                                               const std::uint8_t * lg_ptr, std::size_t lg_bytes) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        if (state_ptr && state_sz > 0) {
+            const std::size_t head_n = std::min<std::size_t>(4096u, state_sz);
+            h = fnv1a64_bytes(state_ptr, head_n, h);
+            if (state_sz > 4096u) {
+                h = fnv1a64_bytes(state_ptr + state_sz - head_n, head_n, h);
+            }
+            for (std::size_t off = 262144u; off + 64u <= state_sz; off += 262144u) {
+                h = fnv1a64_bytes(state_ptr + off, 64u, h);
+            }
+        }
+        if (lg_ptr && lg_bytes > 0) {
+            const std::size_t lhead = std::min<std::size_t>(4096u, lg_bytes);
+            h = fnv1a64_bytes(lg_ptr, lhead, h);
+            if (lg_bytes > 4096u) {
+                h = fnv1a64_bytes(lg_ptr + lg_bytes - lhead, lhead, h);
+            }
+        }
+        return h;
+    }
+
+    std::string ssd_slot_path(std::size_t idx) const {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "/px-%02u.bin", static_cast<unsigned>(idx));
+        return ssd_dir_ + buf;
+    }
+
+    static bool write_all_fd(int fd, const void * src, std::size_t total) noexcept {
+        const auto * p = static_cast<const std::uint8_t *>(src);
+        std::size_t done = 0;
+        while (done < total) {
+            const std::size_t chunk = std::min<std::size_t>(total - done, 16u << 20);
+#if defined(_WIN32)
+            const int w = ::_write(fd, p + done, static_cast<unsigned>(chunk));
+#else
+            const ssize_t w = ::write(fd, p + done, chunk);
+#endif
+            if (w <= 0) return false;
+            done += static_cast<std::size_t>(w);
+        }
+        return true;
+    }
+
+    static bool read_all_fd(int fd, void * dst, std::size_t total) noexcept {
+        auto * p = static_cast<std::uint8_t *>(dst);
+        std::size_t done = 0;
+        while (done < total) {
+            const std::size_t chunk = std::min<std::size_t>(total - done, 16u << 20);
+#if defined(_WIN32)
+            const int r = ::_read(fd, p + done, static_cast<unsigned>(chunk));
+#else
+            const ssize_t r = ::read(fd, p + done, chunk);
+#endif
+            if (r <= 0) return false;
+            done += static_cast<std::size_t>(r);
+        }
+        return true;
+    }
+
+    static int open_ro_portable(const char * path) noexcept {
+#if defined(_WIN32)
+        return ::_open(path, _O_RDONLY | _O_BINARY);
+#else
+        return ::open(path, O_RDONLY, 0);
+#endif
+    }
+
+    static int open_wo_trunc_portable(const char * path) noexcept {
+#if defined(_WIN32)
+        return ::_open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        return ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
+    }
+
+    static void close_portable(int fd) noexcept {
+#if defined(_WIN32)
+        ::_close(fd);
+#else
+        ::close(fd);
+#endif
+    }
+
+    void update_ssd_indexed_count() noexcept {
+        std::uint64_t n = 0;
+        for (const auto & e : ssd_index_) if (e.valid) ++n;
+        stats.ssd_indexed_entries = n;
+    }
+
+    void configure_ssd_store(const std::string & dir, bool enabled, std::uint32_t n_ctx,
+                             std::uint32_t canon_chunk = 128u, bool spill_on_evict = false) noexcept {
+        ssd_enabled_ = enabled && !dir.empty();
+        ssd_spill_on_evict_ = spill_on_evict;
+        ssd_dir_ = dir;
+        ssd_n_ctx_ = n_ctx;
+        ssd_canon_chunk_ = canon_chunk;
+        for (auto & e : ssd_index_) e = {};
+        if (!ssd_enabled_) {
+            update_ssd_indexed_count();
+            return;
+        }
+#if defined(_WIN32)
+        (void)::_mkdir(ssd_dir_.c_str());
+#else
+        (void)::mkdir(ssd_dir_.c_str(), 0755);
+#endif
+        for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
+            const std::string p = ssd_slot_path(i);
+            const int fd = open_ro_portable(p.c_str());
+            if (fd < 0) continue;
+            SsdPrefixFileHeader hdr{};
+            if (!read_all_fd(fd, &hdr, sizeof(hdr)) ||
+                std::memcmp(hdr.magic, "QWPXSSD1", 8) != 0 ||
+                hdr.version != 1u ||
+                hdr.n_ctx != ssd_n_ctx_ ||
+                hdr.canon_chunk != ssd_canon_chunk_ ||
+                hdr.token_count == 0u || hdr.token_count > ssd_n_ctx_ ||
+                hdr.state_size == 0u || hdr.state_size > (512ull << 20)) {
+                close_portable(fd);
+                continue;
+            }
+            std::vector<llama_token> toks(hdr.token_count);
+            if (!read_all_fd(fd, toks.data(), toks.size() * sizeof(llama_token))) {
+                close_portable(fd);
+                continue;
+            }
+            close_portable(fd);
+            std::uint64_t mh = fnv1a64_bytes(&hdr, offsetof(SsdPrefixFileHeader, meta_checksum));
+            mh = fnv1a64_bytes(toks.data(), toks.size() * sizeof(llama_token), mh);
+            if (mh != hdr.meta_checksum) continue;
+
+            SsdIndexEntry & e = ssd_index_[i];
+            e.valid = true;
+            e.kind = hdr.kind;
+            e.has_logits = (hdr.has_logits != 0);
+            e.canonical_32 = (hdr.canonical_32 != 0);
+            e.last_used = hdr.last_used;
+            e.min_pos = hdr.min_pos;
+            e.max_pos = hdr.max_pos;
+            e.state_size = static_cast<std::size_t>(hdr.state_size);
+            e.logits_count = hdr.logits_count;
+            e.state_checksum = hdr.state_checksum;
+            e.tokens = std::move(toks);
+            if (e.last_used > lru_tick_) lru_tick_ = e.last_used;
+        }
+        update_ssd_indexed_count();
+    }
+
+    bool save_slot_to_ssd(qwen_api_opt::PrefixSlot & slot) noexcept {
+        if (!ssd_enabled_ || !slot.valid || slot.ssd_persisted || slot.tokens.empty() ||
+            slot.state_size == 0 || !slot.state_buf.data()) {
+            return false;
+        }
+        if (!slot.canonical_32 && !slot.has_logits && slot.kind != 3) {
+            return false;
+        }
+        const auto t0 = ProfileClock::now();
+        std::size_t target_idx = kMaxSsdSlots;
+        for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
+            if (ssd_index_[i].valid && ssd_index_[i].tokens == slot.tokens) {
+                if ((ssd_index_[i].has_logits || !slot.has_logits) &&
+                    (ssd_index_[i].canonical_32 || !slot.canonical_32)) {
+                    ssd_index_[i].last_used = slot.last_used;
+                    slot.ssd_persisted = true;
+                    return true;
+                }
+                target_idx = i;
+                break;
+            }
+        }
+        if (target_idx >= kMaxSsdSlots) {
+            for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
+                if (!ssd_index_[i].valid) {
+                    target_idx = i;
+                    break;
+                }
+            }
+        }
+        if (target_idx >= kMaxSsdSlots) {
+            std::size_t lru_i = 0;
+            for (std::size_t i = 1; i < kMaxSsdSlots; ++i) {
+                if (ssd_index_[i].last_used < ssd_index_[lru_i].last_used) lru_i = i;
+            }
+            target_idx = lru_i;
+        }
+
+        const std::size_t lg_bytes = slot.has_logits ? (slot.logits_count * sizeof(float)) : 0u;
+        const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_buf.data()) ? slot.logits_buf.data() : nullptr;
+
+        SsdPrefixFileHeader hdr{};
+        std::memcpy(hdr.magic, "QWPXSSD1", 8);
+        hdr.version = 1u;
+        hdr.kind = slot.kind;
+        hdr.has_logits = (lg_ptr != nullptr) ? 1u : 0u;
+        hdr.canonical_32 = slot.canonical_32 ? 1u : 0u;
+        hdr.n_ctx = ssd_n_ctx_;
+        hdr.canon_chunk = ssd_canon_chunk_;
+        hdr.min_pos = slot.min_pos;
+        hdr.max_pos = slot.max_pos;
+        hdr.token_count = static_cast<std::uint32_t>(slot.tokens.size());
+        hdr.logits_count = (lg_ptr != nullptr) ? static_cast<std::uint32_t>(slot.logits_count) : 0u;
+        hdr.state_size = slot.state_size;
+        hdr.last_used = slot.last_used;
+        std::uint64_t mh = fnv1a64_bytes(&hdr, offsetof(SsdPrefixFileHeader, meta_checksum));
+        mh = fnv1a64_bytes(slot.tokens.data(), slot.tokens.size() * sizeof(llama_token), mh);
+        hdr.meta_checksum = mh;
+        hdr.state_checksum = sample_state_checksum(slot.state_buf.data(), slot.state_size, lg_ptr, lg_bytes);
+
+        const std::string final_path = ssd_slot_path(target_idx);
+        const std::string tmp_path = final_path + ".tmp";
+        (void)std::remove(tmp_path.c_str());
+        const int fd = open_wo_trunc_portable(tmp_path.c_str());
+        if (fd < 0) return false;
+        const bool ok =
+            write_all_fd(fd, &hdr, sizeof(hdr)) &&
+            write_all_fd(fd, slot.tokens.data(), slot.tokens.size() * sizeof(llama_token)) &&
+            write_all_fd(fd, slot.state_buf.data(), slot.state_size) &&
+            (lg_ptr == nullptr || write_all_fd(fd, lg_ptr, lg_bytes));
+        close_portable(fd);
+        if (!ok) {
+            (void)std::remove(tmp_path.c_str());
+            return false;
+        }
+        if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+            (void)std::remove(final_path.c_str());
+            if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+                (void)std::remove(tmp_path.c_str());
+                return false;
+            }
+        }
+
+        SsdIndexEntry & e = ssd_index_[target_idx];
+        e.valid = true;
+        e.kind = hdr.kind;
+        e.has_logits = (hdr.has_logits != 0);
+        e.canonical_32 = (hdr.canonical_32 != 0);
+        e.last_used = hdr.last_used;
+        e.min_pos = hdr.min_pos;
+        e.max_pos = hdr.max_pos;
+        e.state_size = slot.state_size;
+        e.logits_count = hdr.logits_count;
+        e.state_checksum = hdr.state_checksum;
+        e.tokens = slot.tokens;
+        slot.ssd_persisted = true;
+        ++stats.ssd_saves;
+        stats.last_ssd_save_ms = double(profile_elapsed_ns(t0)) / 1e6;
+        update_ssd_indexed_count();
+        return true;
+    }
+
+    qwen_api_opt::PrefixSlot * promote_ssd_slot_to_ram(std::size_t ssd_idx) noexcept {
+        if (!ssd_enabled_ || ssd_idx >= kMaxSsdSlots || !ssd_index_[ssd_idx].valid) return nullptr;
+        SsdIndexEntry & e = ssd_index_[ssd_idx];
+        const auto t0 = ProfileClock::now();
+
+        int dst_idx = -1;
+        for (std::size_t i = 0; i < kMaxSlots; ++i) {
+            if (!slots_[i].valid && slots_[i].state_buf.capacity() >= e.state_size) {
+                dst_idx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (dst_idx < 0) {
+            for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0) {
+                    dst_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (dst_idx >= 0) {
+            auto & cand = slots_[std::size_t(dst_idx)];
+            if (!cand.state_buf.ensure(e.state_size, kMinDirectReserveBytes)) {
+                dst_idx = -1;
+            }
+        }
+        if (dst_idx < 0) {
+            for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                if (slots_[i].state_buf.capacity() < e.state_size) continue;
+                if (dst_idx < 0 || slots_[i].last_used < slots_[std::size_t(dst_idx)].last_used) {
+                    dst_idx = static_cast<int>(i);
+                }
+            }
+        }
+        if (dst_idx < 0) {
+            for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                if (dst_idx < 0 || slots_[i].last_used < slots_[std::size_t(dst_idx)].last_used) {
+                    dst_idx = static_cast<int>(i);
+                }
+            }
+        }
+        if (dst_idx < 0) return nullptr;
+
+        auto & slot = slots_[std::size_t(dst_idx)];
+        if (ssd_spill_on_evict_ && slot.valid && !slot.ssd_persisted) {
+            (void)save_slot_to_ssd(slot);
+        }
+        if (dst_idx == active_full_idx_) active_full_idx_ = -1;
+        if (dst_idx == active_turn_idx_) active_turn_idx_ = -1;
+
+        slot.invalidate();
+        if (!slot.state_buf.ensure(e.state_size, kMinDirectReserveBytes)) return nullptr;
+        const std::size_t lg_bytes = e.has_logits ? (e.logits_count * sizeof(float)) : 0u;
+        if (lg_bytes > 0 && !slot.logits_buf.ensure(lg_bytes, kMinDirectReserveBytes)) return nullptr;
+
+        const std::string p = ssd_slot_path(ssd_idx);
+        const int fd = open_ro_portable(p.c_str());
+        if (fd < 0) {
+            e = {};
+            update_ssd_indexed_count();
+            return nullptr;
+        }
+        SsdPrefixFileHeader hdr{};
+        std::vector<llama_token> file_toks(e.tokens.size());
+        const bool ok =
+            read_all_fd(fd, &hdr, sizeof(hdr)) &&
+            hdr.state_size == e.state_size &&
+            hdr.token_count == e.tokens.size() &&
+            read_all_fd(fd, file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
+            read_all_fd(fd, slot.state_buf.data(), e.state_size) &&
+            (lg_bytes == 0 || read_all_fd(fd, slot.logits_buf.data(), lg_bytes));
+        close_portable(fd);
+        if (!ok || file_toks != e.tokens) {
+            slot.invalidate();
+            e = {};
+            update_ssd_indexed_count();
+            return nullptr;
+        }
+        const std::uint8_t * lg_ptr = (lg_bytes > 0) ? slot.logits_buf.data() : nullptr;
+        if (sample_state_checksum(slot.state_buf.data(), e.state_size, lg_ptr, lg_bytes) != e.state_checksum) {
+            slot.invalidate();
+            e = {};
+            update_ssd_indexed_count();
+            return nullptr;
+        }
+
+        slot.tokens = e.tokens;
+        slot.state_size = e.state_size;
+        slot.logits_count = e.has_logits ? e.logits_count : 0u;
+        slot.has_logits = e.has_logits;
+        slot.canonical_32 = e.canonical_32;
+        slot.ssd_persisted = true;
+        slot.kind = e.kind;
+        slot.min_pos = e.min_pos;
+        slot.max_pos = e.max_pos;
+        slot.last_used = ++lru_tick_;
+        slot.valid = true;
+        e.last_used = slot.last_used;
+        ++stats.ssd_hits;
+        stats.last_ssd_load_ms = double(profile_elapsed_ns(t0)) / 1e6;
+        return &slot;
+    }
+
+    bool persist_one_dirty_slot_if_any() noexcept {
+        if (!ssd_enabled_) return false;
+        int best = -1;
+        for (std::size_t i = 0; i < kMaxSlots; ++i) {
+            const auto & s = slots_[i];
+            if (!s.valid || s.ssd_persisted) continue;
+            const bool high_value = (s.kind == 1 && s.canonical_32) ||
+                                    ((s.kind == 2 && s.has_logits) && s.tokens.size() >= 96u) ||
+                                    (s.kind == 3 && s.tokens.size() >= 96u);
+            if (!high_value) continue;
+            if (best < 0 || s.tokens.size() > slots_[std::size_t(best)].tokens.size()) {
+                best = static_cast<int>(i);
+            }
+        }
+        return (best >= 0) ? save_slot_to_ssd(slots_[std::size_t(best)]) : false;
+    }
+
     void clear() noexcept {
         for (auto & s : slots_) s.clear_all();
         lru_tick_ = 0;
@@ -363,6 +812,7 @@ struct PrefixCacheHelper {
         slot.valid = false;
         slot.has_logits = false;
         slot.canonical_32 = false;
+        slot.ssd_persisted = false;
         slot.logits_count = 0;
         if (!slot.state_buf.ensure(sz, kMinDirectReserveBytes)) {
             slot.invalidate();
@@ -482,6 +932,10 @@ struct PrefixCacheHelper {
             }
         }
         if (victim_idx >= 0) {
+            if (ssd_spill_on_evict_ && slots_[std::size_t(victim_idx)].valid &&
+                !slots_[std::size_t(victim_idx)].ssd_persisted) {
+                (void)save_slot_to_ssd(slots_[std::size_t(victim_idx)]);
+            }
             if (victim_idx == active_full_idx_) active_full_idx_ = -1;
             if (victim_idx == active_turn_idx_) active_turn_idx_ = -1;
             if (capture_into_slot(engine, slots_[std::size_t(victim_idx)], tok_ptr, pos_len, save_logits, kind, canonical_32)) {
@@ -552,6 +1006,20 @@ struct PrefixCacheHelper {
                     }
                 }
             }
+            if (!exact_cand && ssd_enabled_) {
+                int best_ssd_exact = -1;
+                for (std::size_t si = 0; si < kMaxSsdSlots; ++si) {
+                    const auto & se = ssd_index_[si];
+                    if (se.valid && se.has_logits && se.tokens == engine.prompt_) {
+                        if (best_ssd_exact < 0 || se.last_used > ssd_index_[std::size_t(best_ssd_exact)].last_used) {
+                            best_ssd_exact = static_cast<int>(si);
+                        }
+                    }
+                }
+                if (best_ssd_exact >= 0) {
+                    exact_cand = promote_ssd_slot_to_ram(static_cast<std::size_t>(best_ssd_exact));
+                }
+            }
             if (exact_cand) {
                 const std::size_t vocab_n = std::size_t(llama_vocab_n_tokens(engine.vocabulary_));
                 if (exact_cand->logits_count == vocab_n && restore_slot(engine, *exact_cand)) {
@@ -592,6 +1060,29 @@ struct PrefixCacheHelper {
                 }
             }
 
+            if (ssd_enabled_) {
+                const std::size_t ram_best_len = part_cand ? part_cand->tokens.size() : 0u;
+                int best_ssd_part = -1;
+                for (std::size_t si = 0; si < kMaxSsdSlots; ++si) {
+                    const auto & se = ssd_index_[si];
+                    if (se.valid && se.canonical_32 && !se.tokens.empty() && se.tokens.size() < prompt_len &&
+                        se.tokens.size() >= ram_best_len + 32u && is_kpool_aligned(se.tokens.size())) {
+                        if (std::equal(se.tokens.begin(), se.tokens.end(), engine.prompt_.begin())) {
+                            if (best_ssd_part < 0 ||
+                                se.tokens.size() > ssd_index_[std::size_t(best_ssd_part)].tokens.size() ||
+                                (se.tokens.size() == ssd_index_[std::size_t(best_ssd_part)].tokens.size() &&
+                                 se.last_used > ssd_index_[std::size_t(best_ssd_part)].last_used)) {
+                                best_ssd_part = static_cast<int>(si);
+                            }
+                        }
+                    }
+                }
+                if (best_ssd_part >= 0) {
+                    if (auto * promoted = promote_ssd_slot_to_ram(static_cast<std::size_t>(best_ssd_part))) {
+                        part_cand = promoted;
+                    }
+                }
+            }
             bool restored_partial = false;
             int restored_slot_idx = -1;
             if (part_cand && restore_slot(engine, *part_cand)) {
@@ -622,7 +1113,7 @@ struct PrefixCacheHelper {
                 stats.last_hit_kind = 0;
             }
 
-            const std::size_t chunk = std::max<std::size_t>(1, engine.prefill_tokens_);
+            constexpr std::size_t chunk = 32;
             const std::size_t cur_pos = std::size_t(engine.position_);
             const bool cur_canonical_32 = restored_partial
                 ? (part_cand->canonical_32 && ((part_cand->tokens.size() % chunk) == 0))
@@ -770,3 +1261,21 @@ struct PrefixCacheHelper {
 };
 
 } // namespace qwen_app
+
+#if defined(__ELF__)
+#define QWEN_API_WEAK_SYM __attribute__((weak))
+#else
+#define QWEN_API_WEAK_SYM
+#endif
+extern "C" QWEN_API_WEAK_SYM unsigned qwen_app_moe_actual_slots() noexcept;
+extern "C" QWEN_API_WEAK_SYM unsigned qwen_app_moe_occupied_slots() noexcept;
+extern "C" QWEN_API_WEAK_SYM void qwen_app_moe_prewarm_stats(
+    std::uint32_t * out_actual_slots,
+    std::uint32_t * out_occupied_slots,
+    std::uint32_t * out_prewarmed_slots,
+    std::uint32_t * out_prewarmed_primary,
+    std::uint32_t * out_prewarmed_part_preadv,
+    double * out_prewarm_ms,
+    std::uint64_t * out_saves) noexcept;
+extern "C" QWEN_API_WEAK_SYM bool qwen_app_moe_save_residency(const char * path) noexcept;
+extern "C" QWEN_API_WEAK_SYM std::uint32_t qwen_app_moe_prewarm_residency(const char * path) noexcept;

@@ -81,7 +81,14 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "m2b2_zero_split_exact_gpu_router"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "p3_p4b_ssd_prefix_and_hot_moe_prewarm"', out_default)
+        self.assertIn("std::uint32_t configured_prefill_tokens = 32u;", out_default)
+        self.assertIn("ctx_params.n_batch = configured_prefill_tokens;", out_default)
+        self.assertIn("ctx_params.n_ubatch = configured_prefill_tokens;", out_default)
+        self.assertIn("PrefixCacheHelper::set_engine_prefill_tokens(*engine, configured_prefill_tokens);", out_default)
+        self.assertIn('"moe_prewarm"', out_default)
+        self.assertIn('"ssd_enabled"', out_default)
+        self.assertIn("on_server_idle", out_default)
         self.assertIn('"RADV_PS5_PROFILE_CACHE_ID"', out_default)
         self.assertIn('"MESA_DISK_CACHE_DATABASE_EXCLUSIVE"', out_default)
         self.assertIn('"shader_cache"', out_default)
@@ -1561,6 +1568,375 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
             r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_unimem_ubatch_ssd_prefix_and_moe_prewarm_contracts(self) -> None:
+        synth_cache = NL.join([
+            '#include "direct_gpu_bundle_io.inc"',
+            "struct llama_moe_cache {",
+            "struct impl {",
+            "    static constexpr int64_t max_batch = 32;",
+            "    void init_group() {",
+            "        g.slru.init(model.layers.size(), n_expert, g.n_slots, g.layers.size());",
+            "            resident_reuse_reset=[](void *value,qwen_resident_cache_reset_stats *out){static_cast<impl *>(value)->reset_resident(out);};",
+            "    }",
+            "    ggml_backend_t backend(int32_t il) const { return nullptr; }",
+            "    void copy() {",
+            "        std::array<bool,320> delivered{};",
+            "        std::array<size_t,320>selected{};",
+            "        std::array<size_t, 320> fallback_sel{};",
+            "        std::array<DirectBundleJob, 320> djobs{};",
+            "        std::array<size_t, 320> dfill_idx{};",
+            "        std::array<size_t,320>available{};",
+            "    }",
+            "};",
+            "};",
+            "llama_moe_cache::llama_moe_cache() {}",
+        ])
+        out_wide = builder.transform_cache_wide_batch_and_hot_prewarm(synth_cache)
+        self.assertIn("static constexpr int64_t max_batch = 256;", out_wide)
+        self.assertNotIn("320>", out_wide)
+        self.assertIn("std::array<DirectBundleJob, 512> djobs{};", out_wide)
+        self.assertIn('#include "moe_residency_codec.h"', out_wide)
+        self.assertIn("save_residency_to_file", out_wide)
+        self.assertIn("prewarm_residency_from_file", out_wide)
+        self.assertIn("scheduler_slot_maps->prime_from_sources();", out_wide)
+        self.assertIn("qwen_app_moe_prewarm_residency", out_wide)
+        with self.assertRaises(ValueError):
+            builder.transform_cache_wide_batch_and_hot_prewarm(synth_cache.replace("max_batch = 32", "max_batch = 16"))
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            self.skipTest("Host clang++ not available")
+        env = os.environ.copy()
+        clang_dir = str(Path(clangxx).parent)
+        env["PATH"] = clang_dir + os.pathsep + env.get("PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Probe 1: moe_residency_codec.h ("QWMOER01") + SchedulerSlotMaps::prime_from_sources() (49 layers w/ null MTP layer 48)
+            (tmp_path / "ggml.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_I32 = 1 };",
+                    "enum ggml_op { GGML_OP_NONE = 0 };",
+                    "enum ggml_status { GGML_STATUS_SUCCESS = 0 };",
+                    "struct ggml_context { int dummy; };",
+                    "using ggml_backend_t = void *;",
+                    "using ggml_backend_buffer_t = void *;",
+                    "struct ggml_tensor {",
+                    "    ggml_type type = GGML_TYPE_I32;",
+                    "    ggml_op op = GGML_OP_NONE;",
+                    "    int64_t ne[4]{512, 1, 1, 1};",
+                    "    ggml_tensor * view_src = nullptr;",
+                    "    size_t view_offs = 0;",
+                    "    ggml_backend_buffer_t buffer = nullptr;",
+                    "    void * data = nullptr;",
+                    "};",
+                    "struct ggml_init_params { size_t mem_size; void * mem_buffer; bool no_alloc; };",
+                    "inline size_t ggml_tensor_overhead() { return sizeof(ggml_tensor); }",
+                    "inline int64_t ggml_nelements(const ggml_tensor * t) { return t->ne[0]*t->ne[1]*t->ne[2]*t->ne[3]; }",
+                    "inline bool ggml_is_contiguous(const ggml_tensor *) { return true; }",
+                    "ggml_context * ggml_init(ggml_init_params);",
+                    "void ggml_free(ggml_context *);",
+                    "ggml_tensor * ggml_new_tensor_1d(ggml_context *, ggml_type, int64_t);",
+                    "ggml_tensor * ggml_view_1d(ggml_context *, ggml_tensor *, int64_t, size_t);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "ggml-backend.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    '#include "ggml.h"',
+                    "ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors(ggml_context *, ggml_backend_t);",
+                    "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t);",
+                    "void ggml_backend_buffer_free(ggml_backend_buffer_t);",
+                    "const char * ggml_backend_name(ggml_backend_t);",
+                    "void ggml_backend_synchronize(ggml_backend_t);",
+                    "void ggml_backend_tensor_set(ggml_tensor *, const void *, size_t, size_t);",
+                    "void ggml_backend_tensor_get(const ggml_tensor *, void *, size_t, size_t);",
+                    "ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t, ggml_tensor *, void *);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "ggml-alloc.h").write_text("#pragma once\n", encoding="utf-8")
+
+            res_probe_cpp = tmp_path / "residency_and_prime_probe.cpp"
+            res_probe_cpp.write_text(
+                NL.join([
+                    '#include "moe_residency_codec.h"',
+                    '#include "scheduler_slot_maps.h"',
+                    "#include <cstdio>",
+                    "#include <cstring>",
+                    "#include <vector>",
+                    "static std::vector<ggml_tensor *> g_created_tensors;",
+                    "static std::vector<std::uint8_t> g_gpu_storage;",
+                    "ggml_context * ggml_init(ggml_init_params) { return new ggml_context{1}; }",
+                    "void ggml_free(ggml_context * c) { for (auto * t : g_created_tensors) delete t; g_created_tensors.clear(); delete c; }",
+                    "ggml_tensor * ggml_new_tensor_1d(ggml_context *, ggml_type tp, int64_t n) {",
+                    "    auto * t = new ggml_tensor(); t->type = tp; t->ne[0] = n;",
+                    "    g_gpu_storage.assign(std::size_t(n) * 4u, 0);",
+                    "    t->data = g_gpu_storage.data(); g_created_tensors.push_back(t); return t;",
+                    "}",
+                    "ggml_tensor * ggml_view_1d(ggml_context *, ggml_tensor * base, int64_t n, size_t off) {",
+                    "    auto * t = new ggml_tensor(); t->type = base->type; t->ne[0] = n; t->view_src = base; t->view_offs = off;",
+                    "    t->data = static_cast<std::uint8_t *>(base->data) + off; g_created_tensors.push_back(t); return t;",
+                    "}",
+                    "static int g_fake_buf = 1;",
+                    "ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors(ggml_context *, ggml_backend_t) { return &g_fake_buf; }",
+                    "size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t) { return g_gpu_storage.size(); }",
+                    "void ggml_backend_buffer_free(ggml_backend_buffer_t) {}",
+                    "const char * ggml_backend_name(ggml_backend_t) { return \"MockCPU\"; }",
+                    "void ggml_backend_synchronize(ggml_backend_t) {}",
+                    "void ggml_backend_tensor_set(ggml_tensor * t, const void * src, size_t off, size_t sz) {",
+                    "    std::memcpy(static_cast<std::uint8_t *>(t->data) + off, src, sz);",
+                    "}",
+                    "void ggml_backend_tensor_get(const ggml_tensor * t, void * dst, size_t off, size_t sz) {",
+                    "    std::memcpy(dst, static_cast<const std::uint8_t *>(t->data) + off, sz);",
+                    "}",
+                    "ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t b, ggml_tensor * t, void * addr) {",
+                    "    t->buffer = b; t->data = addr; return GGML_STATUS_SUCCESS;",
+                    "}",
+                    "int main(int argc, char ** argv) {",
+                    "    if (argc < 2) return 1;",
+                    "    const std::string res_file = std::string(argv[1]) + \"/moe-residency.bin\";",
+                    "    std::vector<std::int32_t> entries(300);",
+                    "    for (std::size_t i = 0; i < entries.size(); ++i) {",
+                    "        std::uint32_t packed = static_cast<std::uint32_t>(i * 7u) | ((i % 2u) ? qwen_app::kMoeResidencyProtectedBit : 0u);",
+                    "        entries[i] = static_cast<std::int32_t>(packed);",
+                    "    }",
+                    "    if (qwen_app::qwen_moe_residency_write_entries_with(",
+                    "            res_file.c_str(), entries.data(), 100, 48, 512, 256,",
+                    "            qwen_app::qwen_moe_portable_open, qwen_app::qwen_moe_portable_close)) return 2;",
+                    "    if (!qwen_app::qwen_moe_residency_write_entries_with(",
+                    "            res_file.c_str(), entries.data(), entries.size(), 48, 512, 256,",
+                    "            qwen_app::qwen_moe_portable_open, qwen_app::qwen_moe_portable_close)) return 3;",
+                    "    std::vector<std::int32_t> loaded;",
+                    "    if (!qwen_app::qwen_moe_residency_read_entries_with(",
+                    "            res_file.c_str(), 48, 512, loaded,",
+                    "            qwen_app::qwen_moe_portable_open, qwen_app::qwen_moe_portable_close)) return 4;",
+                    "    if (loaded != entries) return 5;",
+                    "    if (qwen_app::qwen_moe_residency_read_entries_with(",
+                    "            res_file.c_str(), 32, 512, loaded,",
+                    "            qwen_app::qwen_moe_portable_open, qwen_app::qwen_moe_portable_close)) return 6;",
+                    "    {",
+                    "        FILE * fp = std::fopen(res_file.c_str(), \"r+b\");",
+                    "        if (!fp) return 7;",
+                    "        std::fseek(fp, long(sizeof(qwen_app::QwenMoeResidencyHeader) + 12), SEEK_SET);",
+                    "        unsigned char b = 0; (void)std::fread(&b, 1, 1, fp); b ^= 0x5au;",
+                    "        std::fseek(fp, long(sizeof(qwen_app::QwenMoeResidencyHeader) + 12), SEEK_SET);",
+                    "        (void)std::fwrite(&b, 1, 1, fp); std::fclose(fp);",
+                    "    }",
+                    "    if (qwen_app::qwen_moe_residency_read_entries_with(",
+                    "            res_file.c_str(), 48, 512, loaded,",
+                    "            qwen_app::qwen_moe_portable_open, qwen_app::qwen_moe_portable_close)) return 8;",
+                    "    std::vector<std::array<std::int32_t, 512>> cpu_maps(48);",
+                    "    std::vector<ggml_tensor> src_tensors(48);",
+                    "    std::vector<const ggml_tensor *> sources(49, nullptr);",
+                    "    for (std::size_t l = 0; l < 48; ++l) {",
+                    "        cpu_maps[l].fill(-1);",
+                    "        cpu_maps[l][(l * 3) % 512] = static_cast<std::int32_t>(l * 10);",
+                    "        src_tensors[l].data = cpu_maps[l].data();",
+                    "        sources[l] = &src_tensors[l];",
+                    "    }",
+                    "    int fake_backend = 1;",
+                    "    qwen_app::scheduler_slot_map_reuse.store(true);",
+                    "    qwen_app::SchedulerSlotMaps ssm(&fake_backend, sources, 3712);",
+                    "    std::vector<ggml_tensor> dst_tensors(48);",
+                    "    for (std::size_t l = 0; l < 48; ++l) {",
+                    "        if (!ssm.bind_before_allocation(&fake_backend, sources[l], &dst_tensors[l], 0)) return 9;",
+                    "    }",
+                    "    ssm.prime_from_sources();",
+                    "    ssm.verify_completed();",
+                    "    const auto uploads_before = qwen_app::scheduler_slot_map_counts[1];",
+                    "    for (unsigned l = 0; l < 48; ++l) {",
+                    "        if (!ssm.try_skip_unchanged(&fake_backend, l, sources[l], &dst_tensors[l])) return 10;",
+                    "    }",
+                    "    if (qwen_app::scheduler_slot_map_counts[1] != uploads_before) return 11;",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            res_probe_exe = tmp_path / "residency_and_prime_probe.exe"
+            r_cc1 = subprocess.run(
+                [clangxx, "-std=c++20", f"-I{tmp_path}", f"-I{ROOT / 'native/app'}", str(res_probe_cpp), "-o", str(res_probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc1.returncode, 0, r_cc1.stderr)
+            r_run1 = subprocess.run([str(res_probe_exe), str(tmp_path)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run1.returncode, 0, f"rc={r_run1.returncode} stderr={r_run1.stderr}")
+
+            # Probe 2: PrefixCacheHelper 12-slot "QWPXSSD1" NVMe SSD store
+            ssd_dir = tmp_path / "ssd_px"
+            (tmp_path / "llama.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "using llama_token = int32_t;",
+                    "using llama_pos = int32_t;",
+                    "using llama_seq_id = int32_t;",
+                    "using ggml_backend_buffer_type_t = void *;",
+                    "constexpr llama_token LLAMA_TOKEN_NULL = -1;",
+                    "constexpr uint32_t LLAMA_STATE_SEQ_FLAGS_NONE = 0;",
+                    "struct llama_model {};",
+                    "struct llama_context {};",
+                    "struct llama_vocab {};",
+                    "struct llama_sampler {};",
+                    "struct llama_memory_i {};",
+                    "using llama_memory_t = llama_memory_i *;",
+                    "struct llama_token_data { llama_token id; float logit; float p; };",
+                    "struct llama_model_params {};",
+                    "struct llama_context_params {};",
+                    "enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE = 0 };",
+                    "int32_t llama_tokenize(const llama_vocab *, const char *, int32_t, llama_token *, int32_t, bool, bool);",
+                    "size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t);",
+                    "size_t llama_state_seq_get_data_ext(llama_context *, uint8_t *, size_t, llama_seq_id, uint32_t);",
+                    "size_t llama_state_seq_set_data_ext(llama_context *, const uint8_t *, size_t, llama_seq_id, uint32_t);",
+                    "int32_t llama_vocab_n_tokens(const llama_vocab *);",
+                    "llama_memory_t llama_get_memory(const llama_context *);",
+                    "llama_pos llama_memory_seq_pos_min(llama_memory_t, llama_seq_id);",
+                    "llama_pos llama_memory_seq_pos_max(llama_memory_t, llama_seq_id);",
+                    "void llama_memory_clear(llama_memory_t, bool);",
+                    "void llama_sampler_reset(llama_sampler *);",
+                    "void llama_synchronize(llama_context *);",
+                    "uint32_t llama_n_ctx(const llama_context *);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "llama-batch.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    '#include "llama.h"',
+                    "#include <vector>",
+                    "struct llama_batch_ext { std::vector<llama_token> tokens; };",
+                    "bool llama_batch_ext_set_output_logits(llama_batch_ext *, int32_t, bool);",
+                ]),
+                encoding="utf-8",
+            )
+            ssd_probe_cpp = tmp_path / "ssd_prefix_probe.cpp"
+            ssd_probe_cpp.write_text(
+                NL.join([
+                    "#define QWEN_API_OPTIM_NO_WRAP 1",
+                    '#include "qwen_api_optim.h"',
+                    "#include <cstdio>",
+                    "#include <cstring>",
+                    "static llama_pos g_min_pos = 0, g_max_pos = -1;",
+                    "int32_t llama_tokenize(const llama_vocab *, const char *, int32_t, llama_token *, int32_t, bool, bool) { return 0; }",
+                    "size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t) { return 524288u; }",
+                    "size_t llama_state_seq_get_data_ext(llama_context *, uint8_t * dst, size_t sz, llama_seq_id, uint32_t) {",
+                    "    std::memset(dst, static_cast<int>(g_max_pos & 0xff), sz);",
+                    "    return sz;",
+                    "}",
+                    "size_t llama_state_seq_set_data_ext(llama_context *, const uint8_t * src, size_t sz, llama_seq_id, uint32_t) {",
+                    "    g_min_pos = 0;",
+                    "    g_max_pos = static_cast<llama_pos>(src[1]) | (static_cast<llama_pos>(src[2]) << 8);",
+                    "    return sz;",
+                    "}",
+                    "int32_t llama_vocab_n_tokens(const llama_vocab *) { return 16; }",
+                    "llama_memory_t llama_get_memory(const llama_context *) { return nullptr; }",
+                    "llama_pos llama_memory_seq_pos_min(llama_memory_t, llama_seq_id) { return g_min_pos; }",
+                    "llama_pos llama_memory_seq_pos_max(llama_memory_t, llama_seq_id) { return g_max_pos; }",
+                    "void llama_memory_clear(llama_memory_t, bool) { g_min_pos = -1; g_max_pos = -1; }",
+                    "void llama_sampler_reset(llama_sampler *) {}",
+                    "void llama_synchronize(llama_context *) {}",
+                    "uint32_t llama_n_ctx(const llama_context *) { return 2048; }",
+                    "static void seed_slot(qwen_api_opt::PrefixSlot & s, std::size_t n_tok, std::uint8_t kind, bool canon32, bool logits, std::uint64_t tick) {",
+                    "    s.invalidate();",
+                    "    s.tokens.resize(n_tok);",
+                    "    for (std::size_t i = 0; i < n_tok; ++i) s.tokens[i] = static_cast<llama_token>(100 + i);",
+                    "    s.state_size = 524288u;",
+                    "    (void)s.state_buf.ensure(s.state_size, 0);",
+                    "    std::memset(s.state_buf.data(), static_cast<int>(n_tok & 0xffu), s.state_size);",
+                    "    const llama_pos pmax = static_cast<llama_pos>(n_tok - 1);",
+                    "    s.state_buf.data()[1] = static_cast<std::uint8_t>(pmax & 0xff);",
+                    "    s.state_buf.data()[2] = static_cast<std::uint8_t>((pmax >> 8) & 0xff);",
+                    "    if (logits) {",
+                    "        s.logits_count = 16u;",
+                    "        (void)s.logits_buf.ensure(16u * sizeof(float), 0);",
+                    "        auto * lg = reinterpret_cast<float *>(s.logits_buf.data());",
+                    "        for (int i = 0; i < 16; ++i) lg[i] = float(i) + 0.25f;",
+                    "        s.has_logits = true;",
+                    "    }",
+                    "    s.canonical_32 = canon32;",
+                    "    s.kind = kind;",
+                    "    s.min_pos = 0;",
+                    "    s.max_pos = pmax;",
+                    "    s.last_used = tick;",
+                    "    s.valid = true;",
+                    "}",
+                    "int main(int argc, char ** argv) {",
+                    "    if (argc < 2) return 1;",
+                    "    const std::string dir = argv[1];",
+                    "    {",
+                    "        qwen_app::PrefixCacheHelper c1;",
+                    "        c1.configure_ssd_store(dir, true, 2048u, 128u, false);",
+                    "        seed_slot(c1.slots_[0], 40, 2, false, true, 1);",
+                    "        if (c1.persist_one_dirty_slot_if_any()) return 2;",
+                    "        seed_slot(c1.slots_[1], 192, 1, true, false, 2);",
+                    "        seed_slot(c1.slots_[2], 246, 2, false, true, 3);",
+                    "        if (!c1.persist_one_dirty_slot_if_any()) return 3;",
+                    "        if (!c1.persist_one_dirty_slot_if_any()) return 4;",
+                    "        if (c1.persist_one_dirty_slot_if_any()) return 5;",
+                    "        if (c1.stats.ssd_saves != 2 || c1.stats.ssd_indexed_entries != 2) return 6;",
+                    "    }",
+                    "    {",
+                    "        qwen_app::PrefixCacheHelper c_mismatch;",
+                    "        c_mismatch.configure_ssd_store(dir, true, 2048u, 32u, false);",
+                    "        if (c_mismatch.stats.ssd_indexed_entries != 0) return 7;",
+                    "    }",
+                    "    {",
+                    "        qwen_app::PrefixCacheHelper c2;",
+                    "        c2.configure_ssd_store(dir, true, 2048u, 128u, false);",
+                    "        if (c2.valid_slot_count() != 0 || c2.stats.ssd_indexed_entries != 2) return 8;",
+                    "        auto * s0 = c2.promote_ssd_slot_to_ram(0);",
+                    "        auto * s1 = c2.promote_ssd_slot_to_ram(1);",
+                    "        if (!s0 || !s1 || c2.stats.ssd_hits != 2 || c2.valid_slot_count() != 2) return 9;",
+                    "        if (s0->tokens.size() != 246 || !s0->has_logits || s1->tokens.size() != 192 || !s1->canonical_32) return 10;",
+                    "    }",
+                    "    {",
+                    "        const std::string px0 = dir + \"/px-00.bin\";",
+                    "        FILE * fp = std::fopen(px0.c_str(), \"r+b\");",
+                    "        if (!fp) return 11;",
+                    "        std::fseek(fp, -128L, SEEK_END);",
+                    "        unsigned char b = 0; (void)std::fread(&b, 1, 1, fp); b ^= 0xffu;",
+                    "        std::fseek(fp, -128L, SEEK_END);",
+                    "        (void)std::fwrite(&b, 1, 1, fp); std::fclose(fp);",
+                    "        qwen_app::PrefixCacheHelper c3;",
+                    "        c3.configure_ssd_store(dir, true, 2048u, 128u, false);",
+                    "        if (c3.promote_ssd_slot_to_ram(0) != nullptr) return 12;",
+                    "        if (c3.stats.ssd_indexed_entries != 1) return 13;",
+                    "    }",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            ssd_probe_exe = tmp_path / "ssd_prefix_probe.exe"
+            r_cc2 = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    f"-I{tmp_path}",
+                    f"-I{ROOT / 'native/app'}",
+                    f"-I{ROOT / 'native/qwen_flash_next'}",
+                    str(ssd_probe_cpp),
+                    "-o",
+                    str(ssd_probe_exe),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc2.returncode, 0, r_cc2.stderr)
+            r_run2 = subprocess.run([str(ssd_probe_exe), str(ssd_dir)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run2.returncode, 0, f"rc={r_run2.returncode} stderr={r_run2.stderr}")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`m2b2_zero_split_exact_gpu_router`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`p3_p4b_ssd_prefix_and_hot_moe_prewarm`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
@@ -11,7 +11,8 @@ maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
 `d2_profile_isolated_persistent_shader_cache` +
 `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` +
 `m2a_uma_stream_load_zero_submit_moe_sync` +
-`m2b2_zero_split_exact_gpu_router`). Results come from bounded native validation and
+`m2b2_zero_split_exact_gpu_router` +
+`p3_p4b_ssd_prefix_and_hot_moe_prewarm`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -171,7 +172,15 @@ and PLE fusion) extensions:
 | `s1b_ps5_q80_vec_and_matmul_id_active_col_cull` (warm cache) | **17 / 17** | 17.537 / 21.239 tok/s | 17,662.0 ms / 15.161 tok/s | 26.19 tok/s / 50,394.6 MB | 14.858 / 16.308 tok/s | 117,302.7 ms | Adopted (Stage S1B) |
 | `m2a_uma_stream_load_zero_submit_moe_sync` (warm cache) | **17 / 17** | 18.518 / 22.601 tok/s | 17,603.2 ms / 15.919 tok/s | 26.22 tok/s / 50,394.6 MB | 15.539 / 17.125 tok/s | 115,338.1 ms | Extended in M2B2 |
 | `m2b_fused_topk_moe_single_split_decode` (warm cache) | 6 / 17 | 20.156 / 24.378 tok/s | 17,614.0 ms / 16.164 tok/s | 25.62 tok/s / 52,915.2 MB | 15.679 / 15.617 tok/s | 115,986.7 ms | Refined in M2B2 (`topk_moe` 1-ULP drift) |
-| `m2b2_zero_split_exact_gpu_router` (warm cache) | **17 / 17** | **19.363 / 23.747 tok/s** | **17,598.7 ms** / **16.488 tok/s** | **26.26 tok/s** / 50,394.6 MB | **16.074 / 17.866 tok/s** | **114,009.3 ms** | **Adopted (Stage M2B2)** |
+| `m2b2_zero_split_exact_gpu_router` (warm cache) | **17 / 17** | 19.363 / 23.747 tok/s | 17,598.7 ms / 16.488 tok/s | 26.26 tok/s / 50,394.6 MB | 16.074 / 17.866 tok/s | 114,009.3 ms | Adopted (Stage M2B2) |
+| `p1_ubatch64` (`prefill_tokens = 64`, warm cache) | 0 / 17 | 18.875 / 22.878 tok/s | 14,678.7 ms / 13.799 tok/s | 29.46 tok/s / 46,786.6 MB | 15.276 / 16.929 tok/s | 105,396.9 ms | Rejected (multi-turn GDN premature EOS) |
+| `p1_ubatch128` (`prefill_tokens = 128`, warm cache) | 0 / 17 | 18.698 / 22.648 tok/s | 13,114.2 ms / 11.797 tok/s | 35.32 tok/s / 39,077.4 MB | 15.515 / 17.269 tok/s | 97,173.5 ms | Rejected (`R1->R3` GDN state bleed & premature EOS) |
+| `p2_shexp_ssd_overlap` (intra-layer `shexp` + `preadv` overlap) | 17 / 17 | 18.232 / 22.171 tok/s | 18,325.4 ms / 15.704 tok/s | 24.96 tok/s / 50,394.6 MB | 15.322 / 17.078 tok/s | 119,900.3 ms | Rejected (+54.7 us/layer split+fence > `shexp`) |
+| `p3_ssd_prefix_store` (sync spill-on-evict screen, cold SSD) | **17 / 17** | 19.349 / 23.768 tok/s | 17,578.3 ms / 16.423 tok/s | 26.25 tok/s / 50,394.6 MB | 15.985 / 17.912 tok/s | 115,318.5 ms | Refined to idle persistence (`120.5x` restart restore) |
+| `p4a_slots3968` (3,968-slot monolithic MoE bank expansion) | — | — | — | — | — | `backend_abort` | Rejected (`3,712` = physical Direct extent ceiling) |
+| `p4b_slots3712_hot_prewarm` (sequential-LBA `QD=8` startup pre-warm) | **17 / 17** | 19.632 / 23.959 tok/s | 17,518.3 ms / 16.484 tok/s | 26.27 tok/s / 50,316.3 MB | 16.078 / 17.855 tok/s | 112,860.9 ms | Extended in P3+P4B (`R0_cold` prefill `-22.82%`) |
+| `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (cold SSD prefix, `ssd_enabled=false`) | **17 / 17** | 19.623 / 24.027 tok/s | 17,570.4 ms / 16.556 tok/s | 26.28 tok/s / 50,234.9 MB | 16.133 / 17.848 tok/s | 113,025.8 ms | Adopted (Cold-SSD-prefix baseline) |
+| `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (default warm canonical SSD prefix) | **17 / 17** | **19.642 / 24.090 tok/s** | **14,177.9 ms** / 16.356 tok/s | **26.32 tok/s** / 50,190.3 MB | **16.145 / 17.838 tok/s** | **108,577.6 ms** | **Adopted (Stage P3+P4B)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -440,6 +449,56 @@ decode to **19.363 / 23.747 tok/s**, Cohort B mean decode to **16.488 tok/s**
 (26.26 tok/s)**, `LP3`/`LP4` recovery to **16.074 / 17.866 tok/s**, and cutting
 full 17-request suite total by **-3,293.5 ms** vs `s1b` (**-4,412.2 ms** vs
 `d3b2_d2`) to **114,009.3 ms** (**-69,159.8 ms / -37.76%** vs `0_baseline`).
+Building on `m2b2_zero_split_exact_gpu_router`, four unified-memory MoE/SSD
+mechanisms inspired by `AIEngineOnSmallUniMem` were evaluated on live PS5
+hardware: (1) widening `prefill_tokens` / `n_ubatch` (`p1_ubatch64` at
+**105,396.9 ms**, `LP2` **29.46 tok/s**; `p1_ubatch128` at **97,173.5 ms**,
+`LP2` **21,544.7 ms / 35.32 tok/s**, `-11.31 GB` less SSD I/O) accelerated raw
+prefill matmuls by deduplicating unique routed experts per layer, but inspection
+of all 17 responses showed that `P1-model-source-65225`'s Gated DeltaNet
+(`SSM_CONV` / `GDN` / `PLE`) kernels are qualified strictly on `32`-token
+sub-batches (`prefill_tokens = 32`): `n_ubatch > 32` caused cross-request GDN
+recurrent-state bleed (`R1`'s Tokyo-Hakata Shinkansen tokens leaked into `R3`'s
+PS5 architecture answer as `# 東京（山）`) and multi-turn premature-EOS
+truncation (`MT2` `47 -> 7` tok, `MT3` `48 -> 3` tok, `MT5` `8 -> 1` tok;
+**0 / 17** parity), so `configured_prefill_tokens` remains **`32`** by default
+while keeping the `max_batch = 256` / `512`-element MoE array bounds safety fix;
+(2) intra-layer GPU shared-expert `shexp` compute + NVMe SSD `preadv` overlap
+(`p2_shexp_ssd_overlap`, **17 / 17** parity, **119,900.3 ms**, `+5,891.1 ms`
+regression) incurred `418.0 ms` (`54.7 us/layer` across 7,641 miss layers) of
+extra Vulkan command-buffer split/fence and `initial_preamble_cs` 4 MiB `GL2`
+invalidation overhead plus UMA memory-controller contention exceeding the
+~10.5-25 us/layer `shexp` compute; (3) monolithic MoE slot expansion beyond
+3,712 (`p4a_slots3968`) hit `backend_abort` because
+`qwen_app_model_device_buffer_reserve` enforces `sceKernelAvailableDirectMemorySize
+>= Bank2 + 512 MiB` against the ~2.26 GB second post-load physical Direct extent
+(making **3,712** the exact 3-bank contiguous physical extent ceiling while the
+6-slot multi-allocation Direct Prefix Cache consumes the remaining fragmented
+headroom); whereas (4) combining **`p3_ssd_prefix_store`** (12-slot `"QWPXSSD1"`
+FNV-1a-verified NVMe SSD tiered/persistent prefix store in
+`native/app/qwen_api_optim.h`, refined to zero-hot-path-overhead `100 ms`
+`on_server_idle` background persistence via `native/app/openai_server.h`) and
+**`p4b_slots3712_hot_prewarm`** (`"QWMOER01"` hot-expert SLRU residency
+persistence in `native/app/moe_residency_codec.h` + startup LBA-sorted
+sequential `QD=8` zero-copy `preadv` & primary-bundle UMA scatter pre-warming
+**3,486-3,491 / 3,712** slots = **5.11 GiB** in **1.74-1.77 s** at **~2.89 GB/s**
++ single-upload `SchedulerSlotMaps::prime_from_sources()`) as
+**`p3_p4b_ssd_prefix_and_hot_moe_prewarm`** (enabled by default in
+`tools/build_openai_api_server.py`) preserved **17 / 17** 0-ULP bit-exact greedy
+parity across all regimes: cutting cold-SSD-prefix `R0_cold` prefill from
+**4,073.6 ms** to **3,286.1 ms** (**-19.33%**; **3,144.1 ms / -22.82%** in
+standalone `p4b`), lifting `R2`/`R4` exact-prefix decode to **28.917 /
+27.928 tok/s** (Cohort A mean **19.642**, warm-exact **24.090 tok/s**), cutting
+cold-RAM post-restart `R4_long_exact` (246 tok) prefill from **10,209.9 ms to
+84.08 ms** (**121.4x faster**, `ssd_load_ms = 63.83 ms`, `eq = True`) and
+`R5_long_shared_prefix` (192-224 shared tok) from **~10,000 ms to
+1,967.2-2,738.1 ms** (`ssd_load_ms = 61.3-62.2 ms`, `eq = True`), extending
+multi-turn Cohort B reuse from **876 to 972 / 1,344** tokens (**17,598.7 ->
+14,177.9 ms** follow-up prefill via 224-token SSD canonical promotion on
+`MT1`/`MT6`), and lowering 17-request suite total to **113,025.8 ms**
+(cold SSD prefix; **112,860.9 ms** standalone `p4b`) and **108,577.6 ms**
+(default warm canonical SSD prefix, **-5,431.7 ms** vs `m2b2`, **-74,591.4 ms /
+-40.72%** vs `0_baseline`).
 
 ## New results
 

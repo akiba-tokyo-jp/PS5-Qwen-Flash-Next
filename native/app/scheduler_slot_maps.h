@@ -148,6 +148,28 @@ public:
         // No address, buffer, view or descriptor is changed by publication.
         return true;
     }
+    void prime_from_sources() {
+        std::vector<std::int32_t> packed(maps_.size() * stride, sentinel);
+        for (std::size_t layer = 0; layer < maps_.size(); ++layer) {
+            if (!sources_[layer]) {
+                std::fill_n(packed.begin() + layer * stride + guard, experts, -1);
+                valid_[layer] = false;
+                continue;
+            }
+            const auto * values = static_cast<const std::int32_t *>(sources_[layer]->data);
+            for (std::size_t i = 0; i < experts; ++i) {
+                need(values[i] >= -1 && (values[i] < 0 || std::size_t(values[i]) < capacity_),
+                     "Scheduler slot map contains an unowned Expert slot");
+            }
+            std::memcpy(&packed[layer * stride + guard], values, experts * sizeof(*values));
+            std::memcpy(sent_[layer].data(), values, experts * sizeof(*values));
+            valid_[layer] = true;
+        }
+        ggml_backend_synchronize(backend_);
+        ggml_backend_tensor_set(storage_, packed.data(), 0, packed.size() * sizeof(std::int32_t));
+        ++scheduler_slot_map_counts[1];
+        scheduler_slot_map_counts[4] += maps_.size() * experts * sizeof(std::int32_t);
+    }
     void verify_completed() const {
         // The caller must first prove backend completion.
         std::vector<std::int32_t> actual(maps_.size() * stride);
