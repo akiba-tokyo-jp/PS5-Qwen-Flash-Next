@@ -345,7 +345,6 @@ def rewrite_vfs_overlay(
             if isinstance(item, dict)
         }
         repo_priority_headers = {
-            "completed_expert_routes.h",
             "scheduler_slot_maps.h",
             "uma_stream_read.h",
             "vk_prefill_pipeline.h",
@@ -1608,9 +1607,10 @@ def main() -> None:
     entry_cpp.write_text(generated, encoding="utf-8", newline="\n")
 
     api_overlay = out_dir / "api_headers"
+    if api_overlay.exists():
+        shutil.rmtree(api_overlay)
     api_overlay.mkdir(parents=True, exist_ok=True)
     for header_name in (
-        "completed_expert_routes.h",
         "openai_server.h",
         "qwen_api_optim.h",
         "llama_engine.h",
