@@ -22,7 +22,7 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,712 (physical 3-bank Direct-extent ceiling; retained across requests + persisted in `"QWMOER01"` `moe-residency.bin` and LBA-sorted `QD=8` zero-copy `preadv` pre-warmed at startup) |
 | Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence) |
-| Steady-state serving path | `p3_p4b_ssd_prefix_and_hot_moe_prewarm` (12-slot `"QWPXSSD1"` NVMe SSD tiered/persistent prefix store with `100 ms` idle persistence + `"QWMOER01"` hot-expert SLRU residency save & sequential-LBA `QD=8` startup pre-warm + single-upload `SchedulerSlotMaps::prime_from_sources()`, built on `m2b2_zero_split_exact_gpu_router`: 1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, layer-wide QD=8 zero-copy `O_DIRECT` `preadv` scatter DMA directly into GPU Direct cache banks, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` light `BOTTOM_OF_PIPE_TS` completion `GCR` + mid-chain preamble `GL2` retention + non-graphics compute queue CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec` compute shaders, idle-GPU AVX2 `VMOVNTDQA` zero-submit UMA MoE `sel`/`slot_map` synchronization, and 0-ULP `ggml_view_2d` single-split GPU decode routing with serialized FLOPs-cap reset) |
+| Steady-state serving path | `c2_c6_wave64_router_qsa_pairs_primary_preadv` (dual-exact 0-ULP Wave64 `ps5_topk_moe_exact.comp` fused router + 6-node `(n_kv + 1)` single-sentinel QSA selection mask + 5-pair / 144-projection-per-token zero-copy resident `Q8_0`/`Q4_0` decode joining + 18-shader PS5 `gfx1013` Wave64 norm/reduction suite `ps5_rms_norm.comp`/`ps5_l2_norm.comp`/`ps5_sum_rows.comp` + 69-FD 100% zero-copy `preadv` covering `part-000..065` and all 3 primary `Q2` hot-expert probe files with selective `<= 8`-lane worker wakeup and contiguous-LBA striping, built on `p3_p4b_ssd_prefix_and_hot_moe_prewarm` and `m2b2_zero_split_exact_gpu_router`: 12-slot `"QWPXSSD1"` NVMe SSD tiered/persistent prefix store with `100 ms` idle persistence, `"QWMOER01"` hot-expert SLRU residency save & sequential-LBA startup pre-warm + single-upload `SchedulerSlotMaps::prime_from_sources()`, 1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` non-graphics compute CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec`, and idle-GPU AVX2 `VMOVNTDQA` zero-submit UMA MoE synchronization with serialized FLOPs-cap reset) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `d03eaf7e…`, selected `cumulative-compute-gl2-cache` |
@@ -69,18 +69,24 @@ persisting canonical-32 and `>= 96`-token checkpoints asynchronously via
 `100 ms` `on_server_idle` ticks) combined with `"QWMOER01"` hot-expert SLRU
 residency persistence and startup LBA-sorted sequential `QD=8` zero-copy
 `preadv` pre-warm + single-upload `SchedulerSlotMaps::prime_from_sources()`
-(`p4b_slots3712_hot_prewarm`, merged as `p3_p4b_ssd_prefix_and_hot_moe_prewarm`)
+(`p4b_slots3712_hot_prewarm`, merged as `p3_p4b_ssd_prefix_and_hot_moe_prewarm`),
+followed by dual-exact 0-ULP Wave64 `topk_moe_f32` router fusion (`C2B`),
+single-sentinel `(n_kv + 1)` QSA mask simplification (`C3`), 144-pair zero-copy
+resident `Q8_0`/`Q4_0` decode projection joining (`C4B`), Wave64
+`rms_norm`/`l2_norm`/`sum_rows` compute shaders (`C5`, 18 total PS5 shaders),
+and 69-FD 100% zero-copy `preadv` across primary hot-expert probes with
+selective worker wakeup and contiguous-LBA striping (`C6`, merged as
+`c2_c6_wave64_router_qsa_pairs_primary_preadv`)
 were adopted after demonstrating post-restart cold-RAM exact-prefix recovery in
-**84.08 ms vs 10,209.9 ms (121.4x faster)**, cold-SSD-prefix `R0_cold` prefill
-reduction (**4,073.6 -> 3,286.1 ms**, **-19.33%**; **3,144.1 ms / -22.82%**
-standalone `p4b`), exact-prefix, shared-prefix, long-prefill (**26.32 tok/s**)
-and interleaved multi-turn prefill/TTFT reductions (**876 -> 972 / 1,344**
-reused follow-up tokens, **14,177.9 ms** follow-up prefill, **-67.64%** vs
-`0_baseline`) plus ~64-90% decode throughput gains over `2_prefix_reuse`
-(exact-prefix **28.917 / 27.928 tok/s**, single-turn mean **19.642 tok/s**,
-warm/exact mean **24.090 tok/s**, multi-turn mean **16.356-16.556 tok/s**, suite
-total **113,025.8 ms** cold SSD prefix / **108,577.6 ms** default warm canonical
-SSD prefix, **-40.72%**)
+**84.1-86.2 ms vs 9,915.9-10,209.9 ms (~115-121x faster)**, cold-SSD-prefix
+`R0_cold` prefill reduction (**4,073.6 -> 3,121.8 ms**, **-23.37%**, startup
+pre-warm **3,491 / 3,712 slots = 5.11 GiB in 1.71 s at ~3.07 GB/s** with
+`fallback_bundles = 0`), 761-token `LP2` prefill acceleration (**28,202.2 ms /
+26.98 tok/s**), and ~99-103% exact-prefix decode throughput gains over
+`2_prefix_reuse` (Direct-RAM exact-prefix **30.443-30.958 / 30.218 tok/s**,
+0-miss warm **34.162 tok/s**, single-turn mean **20.741 tok/s**, warm/exact mean
+**25.632 tok/s**, multi-turn mean **17.217-17.503 tok/s**, suite total
+**109,685.2 ms** cold SSD prefix / **80,611.8 ms** warm 12-slot SSD prefix)
 with **17/17** exact greedy token parity and clean in-place restart stability.
 Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
 freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
@@ -110,7 +116,12 @@ EOS), intra-layer GPU `shexp` compute + NVMe SSD `preadv` overlap
 (`p2_shexp_ssd_overlap`, `+5,891.1 ms` extra split/fence + `GL2` invalidation +
 UMA contention regression), and monolithic MoE bank expansion beyond 3,712 slots
 (`p4a_slots3968`, exceeding the ~2.26 GB second post-load physical Direct extent
-under the 512 MiB Direct reserve floor)
+under the 512 MiB Direct reserve floor), cross-session multi-turn snapshot
+advancement beyond `pos = 224` (`c7a`, `c7b`, `c7c` — 1-ULP GDN drift vs
+`0_baseline`'s `MT2 = 236` / `MT5 = canonical_32` split), and `n_batch = 256`
+macro-batching / unified `n_ubatch = 64` prefill (`c1a_macro_batch256_ubatch32`
+neutral `-16.8 MB` Direct RAM; `c1b_unified_ubatch64` multi-turn early EOS and
+Cohort B/C regressions)
 were benchmarked on live HTTP workloads and
 excluded because none added consistent net speedup with 17/17 exact greedy
 parity and uncompromised multi-turn generation quality. See
