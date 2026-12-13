@@ -257,7 +257,8 @@ inline void serve_openai_api(
     const std::function<void(const char *)> & on_stage,
     const std::function<Json()> & status_extra,
     const std::function<bool()> & is_faulted = {},
-    std::atomic<bool> * stop_requested = nullptr) {
+    std::atomic<bool> * stop_requested = nullptr,
+    const std::function<void()> & on_idle = {}) {
 
     const auto check_faulted = [&]() -> bool {
         return is_faulted ? is_faulted() : false;
@@ -648,6 +649,7 @@ inline void serve_openai_api(
     // Single-owner producer loop: all Vulkan/model work stays strictly on this thread.
     for (;;) {
         std::shared_ptr<ApiJob> job;
+        bool run_idle = false;
         {
             std::unique_lock<std::mutex> lk(q_mutex);
             q_cv.wait_for(lk, std::chrono::milliseconds(100), [&] {
@@ -658,11 +660,18 @@ inline void serve_openai_api(
                     shutting_down = true;
                     break;
                 }
-                continue;
+                run_idle = true;
+            } else {
+                job = std::move(queue.front());
+                queue.pop_front();
+                active_job = job;
             }
-            job = std::move(queue.front());
-            queue.pop_front();
-            active_job = job;
+        }
+        if (run_idle) {
+            if (on_idle) {
+                try { on_idle(); } catch (...) {}
+            }
+            continue;
         }
 
         auto push_sse = [&](const std::string & s) {
