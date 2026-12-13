@@ -47,8 +47,9 @@ S1's third condition was retained2, not exact-prefix.
 
 Each change has its own matched control. Multiplying their percentages would
 invent an unmeasured cumulative comparison. P1 establishes no exact-prefix gain.
-The README's underlying `R1 + P1` baseline table reports the P1 candidate means
-above alongside the later `n4b_ple_precast_and_joined_kv_fusion` OpenAI HTTP suite.
+These `R1 + P1` pre-server engine baseline figures (`10.437 / 12.173 / 13.218 tok/s`
+for cold / retained / exact-prefix) are preserved here as historical context for
+the standalone OpenAI HTTP/SSE server campaigns below.
 
 The [complete report](native-performance-comparisons-20261102.md) and
 [JSON evidence](native-performance-comparisons-20261102.json) preserve cohort
