@@ -4,14 +4,14 @@
 #include <cstdint>
 #include <stdexcept>
 namespace qwen_app {
-// The physical Q8-output candidate keeps 998 planes. Only empty CPU metadata
-// changes between 867/997 active slots; no GPU bank is allocated or released.
+// Active Direct-RAM MoE slot quota within [3072, 3968] across the 3 banks.
+// Only empty CPU metadata changes during reset; no GPU bank is allocated or released.
 template<class LRU>std::uint64_t reset_resident_output_Q8_cache(LRU&lru,unsigned layers,unsigned selected){
-    if((selected!=867&&selected!=997)||(lru.n_slots!=867&&lru.n_slots!=997)||lru.n_expert!=512||
+    if((selected<3072||selected>3968)||(lru.n_slots<3072||lru.n_slots>3968)||lru.n_expert!=512||
        layers!=48||lru.slot_map.size()!=49||lru.key_of.size()!=std::size_t(lru.n_slots)||
        lru.prev.size()!=lru.key_of.size()||lru.next.size()!=lru.key_of.size()||
        lru.is_protected.size()!=lru.key_of.size()||lru.seen.size()!=512)
-        throw std::runtime_error("Resident output Q8 quota escaped its two exact metadata geometries");
+        throw std::runtime_error("Resident output Q8 quota escaped its admitted metadata geometry");
     std::uint64_t occupied=0;unsigned maps=0;
     for(unsigned layer=0;layer<49;++layer){const auto*map=lru.slot_map[layer];if(!map)continue;++maps;
         for(unsigned expert=0;expert<512;++expert){const auto slot=map[expert];

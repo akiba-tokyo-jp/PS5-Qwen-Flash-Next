@@ -1,6 +1,6 @@
 # Project status
 
-Status date: **2026-12-13**. This is a source/evidence baseline, not a live
+Status date: **2026-12-14**. This is a source/evidence baseline, not a live
 console-health report.
 
 ## Established results
@@ -20,20 +20,20 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Resident weights | Quantized deployment; BF16 data retained as reference |
 | Activations and KV/recurrent state | Floating point; original F32 input policy |
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
-| Active expert-cache slots | 3,712 (physical 3-bank Direct-extent ceiling; retained across requests + persisted in `"QWMOER01"` `moe-residency.bin` and LBA-sorted `QD=8` zero-copy `preadv` pre-warmed at startup) |
-| Sequence / prefix state cache | 6-slot PS5 Direct-memory `ModelCheckpoint` cache (1 GiB Direct reserve floor, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence) |
-| Steady-state serving path | `g1_g4_inplace_rs_and_zero_copy_views` (self-targeted in-place `ggml_view_2d` `build_rs` Gated DeltaNet recurrent/conv state aliasing saving ~235 MiB/token GDDR6 copies and 109 `get_rows` dispatches + elision of 444 `GGML_OP_CONT` copies per decode token across `build_hc_mix`, `build_ple` and `build_qsa_sel`, built on `c2_c6_wave64_router_qsa_pairs_primary_preadv`, `p3_p4b_ssd_prefix_and_hot_moe_prewarm` and `m2b2_zero_split_exact_gpu_router`: dual-exact 0-ULP Wave64 `ps5_topk_moe_exact.comp` fused router + 6-node `(n_kv + 1)` single-sentinel QSA selection mask + 5-pair / 144-projection-per-token zero-copy resident `Q8_0`/`Q4_0` decode joining + 18-shader PS5 `gfx1013` Wave64 norm/reduction suite `ps5_rms_norm.comp`/`ps5_l2_norm.comp`/`ps5_sum_rows.comp` + 69-FD 100% zero-copy `preadv` covering `part-000..065` and all 3 primary `Q2` hot-expert probe files with selective `<= 8`-lane worker wakeup and contiguous-LBA striping, 12-slot `"QWPXSSD1"` NVMe SSD tiered/persistent prefix store with `100 ms` idle persistence, `"QWMOER01"` hot-expert SLRU residency save & sequential-LBA startup pre-warm + single-upload `SchedulerSlotMaps::prime_from_sources()`, 1-row prefill logit cropping, omitted per-token stage observer, lock-free inactive route-capture bypass, all-cache-hit MoE layer slot-map skip, request-scoped driver idle/retire/journal-fsync boundary, canary-verified pipelined Vulkan prefill submissions, `n_rs_seq = 0` rollback-slot elision freeing +112 MiB Direct VRAM, persistent F32 PLE conv1d tap cache + 1-token `ple_key + ple_value` matvec fusion, RADV `cumulative-compute-gl2-cache` non-graphics compute CB/DB EOP wait elision & barrier `GL2` retention + Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader/pipeline cache, PS5 `gfx1013` sparse-tile `matmul_id` active-column culling + Wave64 `Q8_0` `mul_mat_vec`, and idle-GPU AVX2 `VMOVNTDQA` zero-submit UMA MoE synchronization with serialized FLOPs-cap reset) |
+| Active expert-cache slots | 3,968 (`+256` slots / `+384 MiB` across the 3 Direct-RAM banks, each `<= 1.987 GiB < 2.00 GiB`; retained across requests + persisted in `"QWMOER01"` `moe-residency.bin` and LBA-sorted `QD=8` zero-copy `preadv` pre-warmed `3,731 / 3,968` slots in `~1.87 s` at startup) |
+| Sequence / prefix state cache | Self-sizing (up to 6-slot) PS5 Direct-memory `ModelCheckpoint` cache (strict 1 GiB OS Direct reserve floor, `1,175.2 MiB` free Direct memory after 17 requests, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence) |
+| Steady-state serving path | `a2_a3_persistent_desc_spinkick_moe3968` (3,968-slot Direct-RAM MoE SLRU pool + startup-prewarmed `8,192`-set dual-partition persistent `VkDescriptorSet` cache across all 49 intra-pass splits + `1.0 ms` unlocked atomic AGC kick-thread spin-polling + `cumulative-compute-gl2-cache-fastwait` `32x pause` / `50 us` micro-sleep fence pacing, built on `g1_g4_inplace_rs_and_zero_copy_views`, `c2_c6_wave64_router_qsa_pairs_primary_preadv`, `p3_p4b_ssd_prefix_and_hot_moe_prewarm` and `m2b2_zero_split_exact_gpu_router`) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
-| Driver | `d03eaf7e…`, selected `cumulative-compute-gl2-cache` |
-| Persistent shader/pipeline caches | Enabled by default only under Blake3 profile-scoped `RADV_PS5_PROFILE_CACHE_ID` (`cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11`, `MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`); hard-disabled whenever `shader_cache_enabled: false` or `RADV_PS5_PROFILE_CACHE_ID` is unset |
+| Driver | `9c4bcc0e…`, selected `cumulative-compute-gl2-cache-fastwait` |
+| Persistent shader/pipeline caches | Enabled by default only under Blake3 profile-scoped `RADV_PS5_PROFILE_CACHE_ID` (`cumulative-compute-gl2-cache-fastwait-d60e61b0912be4415c6a2574`, `MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`); hard-disabled whenever `shader_cache_enabled: false` or `RADV_PS5_PROFILE_CACHE_ID` is unset |
 
 Historical Top2, smaller-cache and original-BF16 profiles are research controls.
 Their settings must not replace actual latest request observations. The lock
 file describes source pins and original preparation; deployment receipts describe
 later optimized profiles.
 
-## OpenAI-compatible server integration (2026-12-07 to 2026-12-13)
+## OpenAI-compatible server integration (2026-12-07 to 2026-12-14)
 
 A standalone headless OpenAI-compatible HTTP/SSE server (`native/app/openai_server.h`,
 `native/app/qwen_api_optim.h`, `native/app/qwen_api_tail.inc` and

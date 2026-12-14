@@ -9,6 +9,7 @@ static mtx_t radv_ps5_kick_lock;
 static cnd_t radv_ps5_kick_wanted;
 static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
 static atomic_bool radv_ps5_kick_initialized = ATOMIC_VAR_INIT(false);
+static atomic_bool radv_ps5_kick_fast_pending = ATOMIC_VAR_INIT(false);
 static bool radv_ps5_kick_thread_started;
 static bool radv_ps5_kick_pending;
 static bool radv_ps5_kick_active;
@@ -79,6 +80,7 @@ radv_ps5_kick_body(void *unused)
       /* No pending=false/active=false gap visible to the query. */
       radv_ps5_kick_active = true;
       radv_ps5_kick_pending = false;
+      atomic_store_explicit(&radv_ps5_kick_fast_pending, false, memory_order_relaxed);
       if (mtx_unlock(&radv_ps5_kick_lock) != thrd_success) {
          radv_ps5_kick_fault("worker_unlock_failed");
          return -1;
@@ -108,6 +110,23 @@ radv_ps5_kick_body(void *unused)
       if (target > radv_ps5_kick_completed_epoch)
          radv_ps5_kick_completed_epoch = target;
       radv_ps5_kick_active = false;
+      if (!radv_ps5_kick_pending && !radv_ps5_kick_failed) {
+         if (mtx_unlock(&radv_ps5_kick_lock) != thrd_success) {
+            radv_ps5_kick_fault("worker_spin_unlock_failed");
+            return -1;
+         }
+         const uint64_t spin_deadline = os_time_get_nano() + UINT64_C(1000000);
+         while (!atomic_load_explicit(&radv_ps5_kick_fast_pending, memory_order_acquire)) {
+            for (unsigned p = 0; p < 16; ++p)
+               __builtin_ia32_pause();
+            if (os_time_get_nano() >= spin_deadline)
+               break;
+         }
+         if (mtx_lock(&radv_ps5_kick_lock) != thrd_success) {
+            radv_ps5_kick_fault("worker_spin_relock_failed");
+            return -1;
+         }
+      }
       /* Keep the lock when returning to cnd_wait, as in the original worker. */
    }
 }
@@ -194,6 +213,7 @@ radv_ps5_kick_submit_finish(uint64_t epoch, bool failed)
       if (epoch > radv_ps5_kick_ready_epoch)
          radv_ps5_kick_ready_epoch = epoch;
       radv_ps5_kick_pending = true;
+      atomic_store_explicit(&radv_ps5_kick_fast_pending, true, memory_order_release);
       if (cnd_signal(&radv_ps5_kick_wanted) != thrd_success) {
          radv_ps5_kick_failed = true;
          failed = true;

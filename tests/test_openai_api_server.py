@@ -81,7 +81,11 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "g1_g4_inplace_rs_and_zero_copy_views"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "a2_a3_persistent_desc_spinkick_moe3968"', out_default)
+        self.assertIn("std::uint32_t target_moe_slots = 3968u;", out_default)
+        self.assertIn("ctx_params.moe_cache_size = expanded_cache_bytes;", out_default)
+        self.assertIn("qwen_vk_prewarm_persistent_descriptors()", out_default)
+        self.assertIn('"vk_desc_cache"', out_default)
         self.assertIn("std::uint32_t configured_prefill_tokens = 32u;", out_default)
         self.assertIn("ctx_params.n_batch = configured_prefill_tokens;", out_default)
         self.assertIn("ctx_params.n_ubatch = configured_prefill_tokens;", out_default)
@@ -2261,6 +2265,105 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             builder.transform_model_graph_zero_copy_decode_views(
                 synth_views.replace("ggml_cont(ctx0, conv_out)", "conv_out")
             )
+
+    def test_persistent_descriptors_spinkick_and_moe3968_contracts(self) -> None:
+        import hashlib
+        import json
+
+        synth_cache_slots = NL.join([
+            "void init_slots() {",
+            "    while (g.n_slots < max_slots && g.n_slots < 3712 && alloc_size(g, g.n_slots + 1) <= budget) {",
+            "        g.n_slots++;",
+            "    }",
+            "    g_qwen_moe_actual_slots.store(std::uint32_t(g.n_slots), std::memory_order_relaxed);",
+            "}",
+            "void reset_slots() {",
+            "    if(groups[0].banks.size()!=3||(groups[0].n_slots!=3072&&groups[0].n_slots!=3712)) throw 1;",
+            "}",
+            "void select_slots(unsigned slots) {",
+            "    if((slots!=3072&&slots!=3712)||!resident_reuse_enabled||!resident_reuse_owner||resident_reuse_thread!=std::this_thread::get_id()) throw 2;",
+            "}",
+        ])
+        out_slots = builder.transform_cache_expanded_moe_slots(synth_cache_slots)
+        self.assertIn("g.n_slots < 3968", out_slots)
+        self.assertIn("output_Q8_selected_slots = unsigned(g.n_slots);", out_slots)
+        self.assertIn("groups[0].n_slots<3072||groups[0].n_slots>3968", out_slots)
+        self.assertIn("slots<3072||slots>3968", out_slots)
+        with self.assertRaises(ValueError):
+            builder.transform_cache_expanded_moe_slots(synth_cache_slots, max_active_slots=4096)
+        with self.assertRaises(ValueError):
+            builder.transform_cache_expanded_moe_slots(synth_cache_slots.replace("3712", "2048", 1))
+
+        # Verify native/driver/source-provenance.json records every tracked native/driver source file and change note.
+        prov = json.loads((ROOT / "native/driver/source-provenance.json").read_text(encoding="utf-8"))
+        for fname in prov["source_files"]:
+            self.assertTrue((ROOT / "native/driver" / fname).is_file(), f"missing {fname}")
+        self.assertTrue(any("kick_impl32.c" in item for item in prov.get("changes", [])))
+        kick_txt = (ROOT / "native/driver/kick_impl32.c").read_text(encoding="utf-8")
+        self.assertIn("radv_ps5_kick_fast_pending", kick_txt)
+
+        ld_vk = builder.build_link_command(
+            ["ld.lld.exe", "--wrap=llama_process", "D:/old/c740a85da42629f1-vulkan-completed-upload.o", "-o", "D:/old/pie.elf"],
+            Path("D:/out/entry.o"),
+            Path("D:/out/pie.elf"),
+            {},
+            vk_buffers_obj=Path("D:/out/vk_buffers.o"),
+        )
+        self.assertIn("--wrap=_ZN8qwen_app18DeviceBufferBudget7reserveEm", ld_vk)
+        self.assertIn("--wrap=ggml_backend_sched_graph_compute_async", ld_vk)
+        self.assertIn("--wrap=_Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context", ld_vk)
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            return
+        env = os.environ.copy()
+        env["PATH"] = str(Path(clangxx).parent) + os.pathsep + env.get("PATH", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            probe_cpp = tmp_path / "reset_3968_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    '#include "resident_output_q8_cache_reset.h"',
+                    "#include <array>",
+                    "#include <vector>",
+                    "struct MockLru {",
+                    "    int n_slots = 0, n_expert = 512;",
+                    "    std::vector<int *> slot_map;",
+                    "    std::vector<int> key_of, prev, next;",
+                    "    std::vector<bool> is_protected, seen;",
+                    "    void init(int layers, int ne, int ns, int) {",
+                    "        n_expert = ne; n_slots = ns;",
+                    "        slot_map.assign(layers, nullptr);",
+                    "        key_of.assign(ns, -1); prev.assign(ns, -1); next.assign(ns, -1);",
+                    "        is_protected.assign(ns, false); seen.assign(ne, false);",
+                    "    }",
+                    "};",
+                    "int main() {",
+                    "    std::array<std::array<int, 512>, 48> maps;",
+                    "    for (auto & m : maps) m.fill(-1);",
+                    "    MockLru lru; lru.init(49, 512, 3968, 48);",
+                    "    for (int i = 0; i < 48; ++i) lru.slot_map[i] = maps[i].data();",
+                    "    maps[0][7] = 3967; lru.key_of[3967] = 7;",
+                    "    if (qwen_app::reset_resident_output_Q8_cache(lru, 48, 3968) != 1) return 1;",
+                    "    if (maps[0][7] != -1 || lru.n_slots != 3968) return 2;",
+                    "    bool threw = false;",
+                    "    try { (void)qwen_app::reset_resident_output_Q8_cache(lru, 48, 3969); } catch (...) { threw = true; }",
+                    "    return threw ? 0 : 3;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "reset_3968_probe.exe"
+            r_cc = subprocess.run(
+                [clangxx, "-std=c++20", "-I", str(ROOT / "native/app"), str(probe_cpp), "-o", str(probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
 
 
 if __name__ == "__main__":

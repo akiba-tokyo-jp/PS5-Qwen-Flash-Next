@@ -170,6 +170,7 @@ public:
         ++scheduler_slot_map_counts[1];
         scheduler_slot_map_counts[4] += maps_.size() * experts * sizeof(std::int32_t);
     }
+    ggml_backend_t backend() const noexcept { return backend_; }
     void verify_completed() const {
         // The caller must first prove backend completion.
         std::vector<std::int32_t> actual(maps_.size() * stride);

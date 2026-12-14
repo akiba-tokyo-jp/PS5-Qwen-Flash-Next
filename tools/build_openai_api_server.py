@@ -25,8 +25,8 @@ import resident_independent_scopes
 import resident_upload_copy
 from shader_storage import elf_objects
 
-DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11"
-DEFAULT_ARM = "g1_g4_inplace_rs_and_zero_copy_views"
+DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-fastwait-d60e61b0912be4415c6a2574"
+DEFAULT_ARM = "a2_a3_persistent_desc_spinkick_moe3968"
 
 IMPORT_STUBS = (
     "libSceAgc.so",
@@ -81,6 +81,8 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) std::uint64_t qwen_vk_flops_cap_reset_count() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_reset_vk_serialized_flops_cap() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_post_submit_stats(std::uint64_t * out_stats);',
+        'extern "C" __attribute__((weak)) void qwen_vk_desc_cache_stats(std::uint64_t * out4) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_vk_prewarm_persistent_descriptors() noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -226,6 +228,7 @@ def transform_candidate_entry(
     new_ctx = "\n".join([
         "        std::uint32_t configured_n_ctx = qwen_app::first_context_tokens;",
         "        std::uint32_t configured_prefill_tokens = 32u;",
+        "        std::uint32_t target_moe_slots = 3968u;",
         "        try {",
         '            std::ifstream app_cfg(cfg_arg);',
         "            if (app_cfg) {",
@@ -238,11 +241,23 @@ def transform_candidate_entry(
         '                    const auto pv = cfg_j.at("prefill_tokens").get<std::uint32_t>();',
         "                    if (pv >= 1 && pv <= 256) configured_prefill_tokens = pv;",
         "                }",
+        '                if (cfg_j.contains("expert_cache_slots") && cfg_j.at("expert_cache_slots").is_number_unsigned()) {',
+        '                    const auto sv = cfg_j.at("expert_cache_slots").get<std::uint32_t>();',
+        "                    if (sv >= 3072u && sv <= 3968u) target_moe_slots = sv;",
+        "                }",
         "            }",
         "        } catch (...) {}",
+        "        std::size_t expanded_cache_bytes = cache_bytes;",
+        "        if (target_moe_slots > 3712u) {",
+        "            const std::size_t req_bytes = std::size_t(target_moe_slots + 1u) * 1536000ull + (4ull << 20);",
+        "            const std::size_t cand_bytes = qwen_app::native_direct_cache_budget(",
+        "                req_bytes, driver_free - remaining, observed_system_headroom(), memory_budget.flexible_reserve);",
+        "            if (cand_bytes >= req_bytes) expanded_cache_bytes = cand_bytes;",
+        "        }",
         "        auto ctx_params = qwen_app::streaming_context_params(",
         "            configured_n_ctx, cache_bytes, prefill_tokens);",
         "        ctx_params.n_rs_seq = 0;",
+        "        ctx_params.moe_cache_size = expanded_cache_bytes;",
         "        ctx_params.n_batch = configured_prefill_tokens;",
         "        ctx_params.n_ubatch = configured_prefill_tokens;",
         "        const auto qwen_d2_t_ctx0 = std::chrono::steady_clock::now();",
@@ -357,6 +372,7 @@ def rewrite_vfs_overlay(
         repo_priority_headers = {
             "direct_gpu_bundle_io.h",
             "direct_gpu_bundle_io.inc",
+            "resident_output_q8_cache_reset.h",
             "scheduler_slot_maps.h",
             "uma_stream_read.h",
             "vk_prefill_pipeline.h",
@@ -498,9 +514,16 @@ def build_link_command(
         ld.append(resolved)
     if "--wrap=llama_process" not in ld:
         raise ValueError("--wrap=llama_process must remain enabled for multi-token prefill logit cropping")
-    for wrap_flag in ("--wrap=open", "--wrap=close", "--wrap=pread"):
+    for wrap_flag in ("--wrap=open", "--wrap=close", "--wrap=pread", "--wrap=_ZN8qwen_app18DeviceBufferBudget7reserveEm"):
         if wrap_flag not in ld:
             ld.insert(1, wrap_flag)
+    if vk_buffers_obj is not None:
+        for wrap_flag in (
+            "--wrap=ggml_backend_sched_graph_compute_async",
+            "--wrap=_Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context",
+        ):
+            if wrap_flag not in ld:
+                ld.insert(1, wrap_flag)
     if llama_graph_obj is not None:
         for wrap_flag in ("--wrap=qwen_app_route_begin", "--wrap=qwen_app_routing_event_begin"):
             if wrap_flag not in ld:
@@ -1411,6 +1434,37 @@ extern "C" __attribute__((visibility("default"))) std::uint32_t qwen_app_moe_pre
     )
 
 
+def transform_cache_expanded_moe_slots(cache_text: str, max_active_slots: int = 3968) -> str:
+    """Expand the Direct-RAM MoE SLRU active-slot ceiling from 3,712 to 3,968 slots across the 3 banks."""
+    if max_active_slots < 3072 or max_active_slots > 3968:
+        raise ValueError(f"Unsupported MoE slot ceiling: {max_active_slots}")
+    out = _require_replace(
+        cache_text,
+        "while (g.n_slots < max_slots && g.n_slots < 3712 && alloc_size(g, g.n_slots + 1) <= budget) {",
+        f"while (g.n_slots < max_slots && g.n_slots < {max_active_slots} && alloc_size(g, g.n_slots + 1) <= budget) {{",
+        "cache_expanded_moe_slots_cap",
+    )
+    out = _require_replace(
+        out,
+        "g_qwen_moe_actual_slots.store(std::uint32_t(g.n_slots), std::memory_order_relaxed);",
+        "output_Q8_selected_slots = unsigned(g.n_slots);\n            g_qwen_moe_actual_slots.store(std::uint32_t(g.n_slots), std::memory_order_relaxed);",
+        "cache_sync_output_q8_selected_slots",
+    )
+    out = _require_replace(
+        out,
+        "groups[0].banks.size()!=3||(groups[0].n_slots!=3072&&groups[0].n_slots!=3712))",
+        "groups[0].banks.size()!=3||(groups[0].n_slots<3072||groups[0].n_slots>3968))",
+        "cache_reset_admitted_slot_range",
+    )
+    out = _require_replace(
+        out,
+        "if((slots!=3072&&slots!=3712)||!resident_reuse_enabled||!resident_reuse_owner||resident_reuse_thread!=std::this_thread::get_id())",
+        "if((slots<3072||slots>3968)||!resident_reuse_enabled||!resident_reuse_owner||resident_reuse_thread!=std::this_thread::get_id())",
+        "cache_select_admitted_slot_range",
+    )
+    return out
+
+
 def apply_unified_patch(base_text: str, patch_text: str) -> str:
     """Apply a single-file unified diff deterministically, failing closed on any context mismatch."""
     src_lines = base_text.replace("\r\n", "\n").splitlines(keepends=True)
@@ -1608,7 +1662,103 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    }",
         "    g_qwen_uma_read_fallback_calls.fetch_add(1, std::memory_order_relaxed);",
     ])
-    return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath")
+    persistent_desc_block = "\n".join([
+        "",
+        '#include "scheduler_slot_maps.h"',
+        "#include <cstddef>",
+        "",
+        'static_assert(offsetof(ggml_backend_vk_context, descriptor_set_idx) == 0x220, "vk_ctx descriptor_set_idx offset mismatch");',
+        'static_assert(offsetof(ggml_backend_vk_context, pipeline_descriptor_set_requirements) == 0x224, "vk_ctx pipeline_descriptor_set_requirements offset mismatch");',
+        "",
+        'extern "C" bool qwen_app_route_is_decode();',
+        "void _Z38ggml_pipeline_allocate_descriptor_setsP23ggml_backend_vk_context(ggml_backend_vk_context * ctx)",
+        '    asm("_Z38ggml_pipeline_allocate_descriptor_setsP23ggml_backend_vk_context");',
+        "",
+        "namespace {",
+        "constexpr uint32_t kQwenPrefillDescBase = 4096u;",
+        "constexpr uint32_t kQwenTotalPrewarmedDescSets = 8192u;",
+        "thread_local bool g_qwen_vk_preserve_desc = false;",
+        "static std::atomic<uint64_t> g_qwen_vk_prefill_batches{0};",
+        "static std::atomic<uint64_t> g_qwen_vk_decode_passes{0};",
+        "static std::atomic<uint64_t> g_qwen_vk_prewarmed_sets{0};",
+        "static std::atomic<uint64_t> g_qwen_vk_preserved_cleanups{0};",
+        "",
+        "struct QwenVkPreserveDescGuard {",
+        "    bool prev_;",
+        "    explicit QwenVkPreserveDescGuard(bool enable) noexcept : prev_(g_qwen_vk_preserve_desc) {",
+        "        g_qwen_vk_preserve_desc = enable;",
+        "    }",
+        "    ~QwenVkPreserveDescGuard() {",
+        "        g_qwen_vk_preserve_desc = prev_;",
+        "    }",
+        "};",
+        "} // namespace",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_vk_prewarm_persistent_descriptors() noexcept {',
+        "    auto * owner = qwen_app::scheduler_slot_map_owner;",
+        "    if (!owner || !owner->backend()) return;",
+        "    auto * vk_ctx = static_cast<ggml_backend_vk_context *>(owner->backend()->context);",
+        "    if (!vk_ctx) return;",
+        "    ggml_backend_synchronize(owner->backend());",
+        "    vk_ctx->pipeline_descriptor_set_requirements = kQwenTotalPrewarmedDescSets;",
+        "    _Z38ggml_pipeline_allocate_descriptor_setsP23ggml_backend_vk_context(vk_ctx);",
+        "    vk_ctx->pipeline_descriptor_set_requirements = 0u;",
+        "    vk_ctx->descriptor_set_idx = 0u;",
+        "    g_qwen_vk_prewarmed_sets.store(vk_ctx->descriptor_sets.size(), std::memory_order_relaxed);",
+        "}",
+        "",
+        'extern "C" __attribute__((visibility("default"))) void qwen_vk_desc_cache_stats(uint64_t * out4) noexcept {',
+        "    if (!out4) return;",
+        "    out4[0] = g_qwen_vk_prefill_batches.load(std::memory_order_relaxed);",
+        "    out4[1] = g_qwen_vk_decode_passes.load(std::memory_order_relaxed);",
+        "    out4[2] = g_qwen_vk_prewarmed_sets.load(std::memory_order_relaxed);",
+        "    out4[3] = g_qwen_vk_preserved_cleanups.load(std::memory_order_relaxed);",
+        "}",
+        "",
+        "void __real__Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context(ggml_backend_vk_context * ctx)",
+        '    asm("__real__Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context");',
+        "void __wrap__Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context(ggml_backend_vk_context * ctx)",
+        '    asm("__wrap__Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context");',
+        "",
+        "void __wrap__Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context(ggml_backend_vk_context * ctx) {",
+        "    const uint32_t saved_idx = ctx ? ctx->descriptor_set_idx : 0u;",
+        "    const uint32_t saved_req = ctx ? ctx->pipeline_descriptor_set_requirements : 0u;",
+        "    __real__Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context(ctx);",
+        "    if (g_qwen_vk_preserve_desc && ctx && saved_idx < kQwenTotalPrewarmedDescSets) {",
+        "        ctx->descriptor_set_idx = saved_idx;",
+        "        ctx->pipeline_descriptor_set_requirements = std::max(saved_req, saved_idx);",
+        "        g_qwen_vk_preserved_cleanups.fetch_add(1, std::memory_order_relaxed);",
+        "    }",
+        "}",
+        "",
+        'extern "C" enum ggml_status __real_ggml_backend_sched_graph_compute_async(',
+        "    ggml_backend_sched_t sched, struct ggml_cgraph * graph);",
+        "",
+        'extern "C" enum ggml_status __wrap_ggml_backend_sched_graph_compute_async(',
+        "    ggml_backend_sched_t sched, struct ggml_cgraph * graph) {",
+        "    auto * owner = qwen_app::scheduler_slot_map_owner;",
+        "    if (owner && owner->backend()) {",
+        "        auto * vk_ctx = static_cast<ggml_backend_vk_context *>(owner->backend()->context);",
+        "        if (vk_ctx) {",
+        "            ggml_backend_synchronize(owner->backend());",
+        "            const bool is_dec = qwen_app_route_is_decode();",
+        "            const uint32_t base = is_dec ? 0u : kQwenPrefillDescBase;",
+        "            vk_ctx->descriptor_set_idx = base;",
+        "            vk_ctx->pipeline_descriptor_set_requirements = base;",
+        "            if (base > 0u) {",
+        "                g_qwen_vk_prefill_batches.fetch_add(1, std::memory_order_relaxed);",
+        "            } else {",
+        "                g_qwen_vk_decode_passes.fetch_add(1, std::memory_order_relaxed);",
+        "            }",
+        "            QwenVkPreserveDescGuard guard(true);",
+        "            return __real_ggml_backend_sched_graph_compute_async(sched, graph);",
+        "        }",
+        "    }",
+        "    return __real_ggml_backend_sched_graph_compute_async(sched, graph);",
+        "}",
+        "",
+    ])
+    return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath") + persistent_desc_block
 
 
 def build_vk_buffers_compile_command(
@@ -1649,6 +1799,11 @@ def build_vk_buffers_compile_command(
                 cc.pop()
             continue
         cc.append(arg)
+    ggml_src_inc = (
+        Path(orig_command[orig_command.index("-c") + 1]).resolve().parents[1]
+        if "-c" in orig_command
+        else shader_stub_dir
+    )
     cc.extend([
         "-mavx2",
         "-Wno-missing-prototypes",
@@ -1657,6 +1812,8 @@ def build_vk_buffers_compile_command(
         str(api_overlay_dir),
         "-I",
         str(shader_stub_dir),
+        "-I",
+        str(ggml_src_inc),
     ])
     return cc
 
@@ -2426,6 +2583,7 @@ def main() -> None:
         "ple_precast_fusion.h",
         "ple_precast_fusion.inc",
         "moe_residency_codec.h",
+        "resident_output_q8_cache_reset.h",
     ):
         shutil.copy2(app_inc / header_name, api_overlay / header_name)
 
@@ -2477,10 +2635,12 @@ def main() -> None:
     cache_vfs_out.write_text(json.dumps(cache_vfs_rewritten, indent=2) + "\n", encoding="utf-8")
     cache_cpp_out = out_dir / "qwen_api_cache.private.cpp"
     cache_cpp_out.write_text(
-        transform_cache_wide_batch_and_hot_prewarm(
-            transform_cache_zero_submit_moe_sync(
-                transform_cache_direct_bundle_io(
-                    transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+        transform_cache_expanded_moe_slots(
+            transform_cache_wide_batch_and_hot_prewarm(
+                transform_cache_zero_submit_moe_sync(
+                    transform_cache_direct_bundle_io(
+                        transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+                    )
                 )
             )
         ),
