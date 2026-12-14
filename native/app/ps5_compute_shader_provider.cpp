@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Lease-verified SPIR-V replacement provider for PS5 gfx1013 compute shaders
-// (32-token sparse MoE prefill matmul_id active-column culling + Wave64 Q8_0 matvec).
+// (32-token sparse MoE prefill matmul_id active-column culling + Wave64 Q8_0/Q4_0/Q2_0/Q2_K/F32 matvecs + TopK/Norm/Sum).
 #include "fused_shader_lease.h"
 #include <atomic>
 #include <cstddef>

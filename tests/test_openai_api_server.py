@@ -81,15 +81,26 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "a2_a3_persistent_desc_spinkick_moe3968"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "f1_f2_f4_wave64_fusion_ub128_async_uma64m"', out_default)
         self.assertIn("std::uint32_t target_moe_slots = 3968u;", out_default)
         self.assertIn("ctx_params.moe_cache_size = expanded_cache_bytes;", out_default)
         self.assertIn("qwen_vk_prewarm_persistent_descriptors()", out_default)
+        self.assertIn("qwen_api_opt::enable_single_submit_decode_tail();", out_default)
         self.assertIn('"vk_desc_cache"', out_default)
-        self.assertIn("std::uint32_t configured_prefill_tokens = 32u;", out_default)
-        self.assertIn("ctx_params.n_batch = configured_prefill_tokens;", out_default)
+        self.assertIn('"gdn_wave64_fusion"', out_default)
+        self.assertIn('"decode_async_overlap"', out_default)
+        self.assertIn("qwen_api_opt::DecodeAsyncGuard decode_async_guard;", out_default)
+        self.assertIn("std::uint32_t configured_prefill_tokens = 128u;", out_default)
+        self.assertIn("ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, 256u);", out_default)
         self.assertIn("ctx_params.n_ubatch = configured_prefill_tokens;", out_default)
-        self.assertIn("PrefixCacheHelper::set_engine_prefill_tokens(*engine, configured_prefill_tokens);", out_default)
+        self.assertIn(
+            "PrefixCacheHelper::set_engine_prefill_tokens(\n                *engine, std::max<std::uint32_t>(configured_prefill_tokens, 256u));",
+            out_default,
+        )
+        self.assertIn(
+            "qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false);",
+            out_default,
+        )
         self.assertIn('"topk_moe_f32"', out_default)
         self.assertIn('"rms_norm_f32"', out_default)
         self.assertIn('"rms_norm_mul_add_f32"', out_default)
@@ -1195,7 +1206,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
 
     def test_ps5_compute_shader_cull_transform_and_provider_contracts(self) -> None:
         specs = builder.make_ps5_compute_shader_specs()
-        self.assertEqual(len(specs), 18)
+        self.assertEqual(len(specs), 25)
         names = [row[0] for row in specs]
         self.assertEqual(names[2], "matmul_id_quant_f32_f16acc")
         self.assertEqual(names[10], "mul_mat_vec_q8_0_f32_f32_subgroup_no_shmem")
@@ -1204,12 +1215,26 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertEqual(names[15], "rms_norm_mul_add_f32")
         self.assertEqual(names[16], "l2_norm_f32")
         self.assertEqual(names[17], "sum_rows_f32")
+        self.assertEqual(names[18], "mul_mat_vec_q8_0_f32_f32_subgroup")
+        self.assertEqual(names[19], "mul_mat_vec_q4_0_f32_f32_subgroup_no_shmem")
+        self.assertEqual(names[20], "mul_mat_vec_q4_0_f32_f32_subgroup")
+        self.assertEqual(names[21], "mul_mat_vec_id_q2_0_f32_f32_subgroup_no_shmem")
+        self.assertEqual(names[22], "mul_mat_vec_id_q2_k_f32_f32_subgroup_no_shmem")
+        self.assertEqual(names[23], "mul_mat_vec_f32_f32_f32_subgroup_no_shmem")
+        self.assertEqual(names[24], "mul_mat_vec_f32_f32_f32_subgroup")
         for comp_name in (
             "ps5_q8_0_vec.comp",
             "ps5_topk_moe_exact.comp",
             "ps5_rms_norm.comp",
             "ps5_l2_norm.comp",
             "ps5_sum_rows.comp",
+            "ps5_q4_0_vec.comp",
+            "ps5_q2_0_vec.comp",
+            "ps5_q2_k_vec.comp",
+            "ps5_f32_vec.comp",
+            "ps5_gdn_gates.comp",
+            "ps5_gdn_inplace.comp",
+            "ps5_rms_norm_gated128.comp",
         ):
             self.assertTrue((ROOT / "native/app" / comp_name).is_file(), comp_name)
 
@@ -2356,6 +2381,237 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             probe_exe = tmp_path / "reset_3968_probe.exe"
             r_cc = subprocess.run(
                 [clangxx, "-std=c++20", "-I", str(ROOT / "native/app"), str(probe_cpp), "-o", str(probe_exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+            r_run = subprocess.run([str(probe_exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_run.returncode, 0, f"rc={r_run.returncode} stderr={r_run.stderr}")
+
+    def test_wave64_gdn_fusion_ub128_async_decode_and_uma64m_contracts(self) -> None:
+        synth_pt = NL.join([
+            "void build_trunk() {",
+            "    ggml_tensor * inp_pos     = build_inp_pos();",
+            "    ggml_tensor * inp_out_ids = build_inp_out_ids();",
+            "",
+            "    // the wide residual starts as hc identical copies of the embedding",
+            "    res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);",
+            '    cb(res->t_h_nextn, crop_hidden ? "h_nextn_full" : "h_nextn", -1);',
+            "    ggml_build_forward_expand(gf, res->t_h_nextn);",
+            "",
+            "    if (crop_after_nextn(inp_out_ids) || (inp_out_ids && n_outputs < n_tokens)) {",
+            "    }",
+            "}",
+            "ggml_tensor * build_norm_gated() {",
+            "    ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);",
+            "    ggml_tensor * gated = ggml_sigmoid(ctx0, gate);",
+            "",
+            "    return ggml_mul(ctx0, normalized, gated);",
+            "}",
+            "void build_gdn() {",
+            "    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);",
+            '    cb(beta, "beta", il);',
+            "",
+            "    beta = ggml_sigmoid(ctx0, beta);",
+            '    cb(beta, "beta_sigmoid", il);',
+            "    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);",
+            '    cb(alpha, "alpha", il);',
+            "",
+            "    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);",
+            "    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);",
+            '    cb(alpha_softplus, "a_softplus", il);',
+            "",
+            "    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus",
+            '    cb(gate, "gate", il);',
+            "",
+            "    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);",
+            "    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);",
+            "}",
+        ])
+        out_gdn = builder.transform_model_graph_skip_zero_output_head(
+            builder.transform_model_graph_wave64_gdn_fusion(synth_pt)
+        )
+        self.assertIn("qwen_rng_128_%d", out_gdn)
+        self.assertIn("qwen_gdn_gt_%d", out_gdn)
+        self.assertIn("qwen_gdn_ip_%d", out_gdn)
+        self.assertIn("ggml_tensor * inp_out_ids = n_outputs > 0 ? build_inp_out_ids() : nullptr;", out_gdn)
+        self.assertIn("if (n_outputs == 0) {", out_gdn)
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_wave64_gdn_fusion(synth_pt.replace("build_recurrent_attn", "missing_attn"))
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_skip_zero_output_head(synth_pt.replace("build_inp_out_ids()", "missing_ids()"))
+
+        synth_vk_buf = NL.join([
+            '#include "ggml-vulkan-common.h"',
+            "void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {",
+            '    VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");',
+            "}",
+        ])
+        out_vk_buf = builder.transform_vk_buffers_uma_stream_read(synth_vk_buf)
+        self.assertIn("constexpr uint32_t kQwenTotalPrewarmedDescSets = 16384u;", out_vk_buf)
+        self.assertIn("width <= ggml_app_transfer_limit / height", out_vk_buf)
+        self.assertIn("bool qwen_vk_backend_is_gpu_idle(ggml_backend_t backend) noexcept", out_vk_buf)
+        self.assertIn('#include "qwen_vk_fused_hooks.inc"', out_vk_buf)
+        self.assertNotIn("src->device->serialize_submissions && vk_ctx->last_total_flops != 0", out_vk_buf)
+        self.assertTrue((ROOT / "native/app/qwen_vk_fused_hooks.inc").is_file())
+
+        ld_vk = builder.build_link_command(
+            ["ld.lld.exe", "--wrap=llama_process", "D:/old/c740a85da42629f1-vulkan-completed-upload.o", "-o", "D:/old/pie.elf"],
+            Path("D:/out/entry.o"),
+            Path("D:/out/pie.elf"),
+            {},
+            vk_buffers_obj=Path("D:/out/vk_buffers.o"),
+        )
+        for wf in (
+            "--wrap=_Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorPS6_",
+            "--wrap=_Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
+            "--wrap=_Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
+            "--wrap=_Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_",
+        ):
+            self.assertIn(wf, ld_vk)
+
+        ws = Path.home() / "ps5-ai"
+        if (ws / "toolchain/shaderc-clang64/clang64/bin/glslc.exe").is_file() and (
+            ws / "toolchain/msys-clang64/clang64/bin/spirv-val.exe"
+        ).is_file():
+            with tempfile.TemporaryDirectory() as tmp_spv:
+                hdr_out = builder.build_ps5_gdn_fused_spv_header(ws, ROOT / "native/app", Path(tmp_spv), os.environ.copy())
+                hdr_txt = hdr_out.read_text(encoding="utf-8")
+                self.assertIn("qwen_ps5_gdn_gates_spv", hdr_txt)
+                self.assertIn("qwen_ps5_gdn_inplace_spv", hdr_txt)
+                self.assertIn("qwen_ps5_rms_norm_gated128_spv", hdr_txt)
+
+        clangxx = find_host_clangxx()
+        if not clangxx:
+            return
+        env = os.environ.copy()
+        env["PATH"] = str(Path(clangxx).parent) + os.pathsep + env.get("PATH", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "llama.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    "#include <cstddef>",
+                    "#include <cstdint>",
+                    "using llama_token = int32_t;",
+                    "using llama_pos = int32_t;",
+                    "using llama_seq_id = int32_t;",
+                    "using ggml_backend_buffer_type_t = void *;",
+                    "constexpr llama_token LLAMA_TOKEN_NULL = -1;",
+                    "constexpr uint32_t LLAMA_STATE_SEQ_FLAGS_NONE = 0;",
+                    "struct llama_model {};",
+                    "struct llama_context {};",
+                    "struct llama_vocab {};",
+                    "struct llama_sampler {};",
+                    "struct llama_memory_i {};",
+                    "using llama_memory_t = llama_memory_i *;",
+                    "struct llama_token_data { llama_token id; float logit; float p; };",
+                    "struct llama_model_params {};",
+                    "struct llama_context_params {};",
+                    "enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE = 0 };",
+                    "int32_t llama_tokenize(const llama_vocab *, const char *, int32_t, llama_token *, int32_t, bool, bool);",
+                    "size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t);",
+                    "size_t llama_state_seq_get_data_ext(llama_context *, uint8_t *, size_t, llama_seq_id, uint32_t);",
+                    "size_t llama_state_seq_set_data_ext(llama_context *, const uint8_t *, size_t, llama_seq_id, uint32_t);",
+                    "int32_t llama_vocab_n_tokens(const llama_vocab *);",
+                    "llama_memory_t llama_get_memory(const llama_context *);",
+                    "llama_pos llama_memory_seq_pos_min(llama_memory_t, llama_seq_id);",
+                    "llama_pos llama_memory_seq_pos_max(llama_memory_t, llama_seq_id);",
+                    "void llama_memory_clear(llama_memory_t, bool);",
+                    "void llama_sampler_reset(llama_sampler *);",
+                    "void llama_synchronize(llama_context *);",
+                    "uint32_t llama_n_ctx(const llama_context *);",
+                ]),
+                encoding="utf-8",
+            )
+            (tmp_path / "llama-batch.h").write_text(
+                NL.join([
+                    "#pragma once",
+                    '#include "llama.h"',
+                    "#include <vector>",
+                    "struct llama_batch_ext {",
+                    "    std::vector<llama_token> tokens;",
+                    "    std::vector<bool> logits;",
+                    "};",
+                    "inline bool llama_batch_ext_set_output_logits(llama_batch_ext * b, int32_t i, bool v) {",
+                    "    if (!b || i < 0 || static_cast<std::size_t>(i) >= b->logits.size()) return false;",
+                    "    b->logits[static_cast<std::size_t>(i)] = v;",
+                    "    return true;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_cpp = tmp_path / "f1_f2_f4_probe.cpp"
+            probe_cpp.write_text(
+                NL.join([
+                    '#include "qwen_api_optim.h"',
+                    "#include <stdexcept>",
+                    "#include <vector>",
+                    "static std::vector<bool> g_seen_logits;",
+                    'extern "C" int32_t __real_llama_process(llama_context *, llama_process_type, llama_batch_ext * b) {',
+                    "    g_seen_logits = b->logits;",
+                    "    return 0;",
+                    "}",
+                    "int32_t llama_tokenize(const llama_vocab *, const char *, int32_t, llama_token *, int32_t, bool, bool) { return 0; }",
+                    "size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t) { return 0; }",
+                    "size_t llama_state_seq_get_data_ext(llama_context *, uint8_t *, size_t, llama_seq_id, uint32_t) { return 0; }",
+                    "size_t llama_state_seq_set_data_ext(llama_context *, const uint8_t *, size_t, llama_seq_id, uint32_t) { return 0; }",
+                    "int32_t llama_vocab_n_tokens(const llama_vocab *) { return 16; }",
+                    "llama_memory_t llama_get_memory(const llama_context *) { return nullptr; }",
+                    "llama_pos llama_memory_seq_pos_min(llama_memory_t, llama_seq_id) { return 0; }",
+                    "llama_pos llama_memory_seq_pos_max(llama_memory_t, llama_seq_id) { return 0; }",
+                    "void llama_memory_clear(llama_memory_t, bool) {}",
+                    "void llama_sampler_reset(llama_sampler *) {}",
+                    "void llama_synchronize(llama_context *) {}",
+                    "uint32_t llama_n_ctx(const llama_context *) { return 2048; }",
+                    "int main() {",
+                    "    std::uint8_t ser = 1u;",
+                    "    qwen_app::g_vk_serialize_submissions_ptr.store(&ser);",
+                    "    // 1. DecodeAsyncGuard toggles serialize_submissions to 0 and restores 1 even on exception.",
+                    "    try {",
+                    "        qwen_api_opt::DecodeAsyncGuard dg;",
+                    "        if (ser != 0u) return 1;",
+                    '        throw std::runtime_error("decode_unwind");',
+                    "    } catch (const std::runtime_error &) {}",
+                    "    if (ser != 1u) return 2;",
+                    "    // 2. Non-final PrefillGuard (need_last_logit=false) zeroes all output_logits and restores true after call.",
+                    "    llama_batch_ext b{ {10, 11, 12, 13}, {true, true, true, true} };",
+                    "    {",
+                    "        qwen_api_opt::PrefillGuard pg(4, false);",
+                    "        if (ser != 0u) return 3;",
+                    "        if (__wrap_llama_process(nullptr, LLAMA_PROCESS_TYPE_DECODE, &b) != 0) return 4;",
+                    "        if (g_seen_logits != std::vector<bool>{false, false, false, false}) return 5;",
+                    "        if (b.logits != std::vector<bool>{true, true, true, true}) return 6;",
+                    "    }",
+                    "    if (ser != 1u || !qwen_api_opt::in_prefill_need_last_logit.load()) return 7;",
+                    "    // 3. Final PrefillGuard (need_last_logit=true) selects only the final token logit.",
+                    "    {",
+                    "        qwen_api_opt::PrefillGuard pg(4, true);",
+                    "        if (__wrap_llama_process(nullptr, LLAMA_PROCESS_TYPE_DECODE, &b) != 0) return 8;",
+                    "        if (g_seen_logits != std::vector<bool>{false, false, false, true}) return 9;",
+                    "    }",
+                    "    return 0;",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            probe_exe = tmp_path / "f1_f2_f4_probe.exe"
+            r_cc = subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    "-I",
+                    str(tmp_path),
+                    "-I",
+                    str(ROOT / "native/app"),
+                    "-I",
+                    str(ROOT / "native/qwen_flash_next"),
+                    str(probe_cpp),
+                    "-o",
+                    str(probe_exe),
+                ],
                 env=env,
                 capture_output=True,
                 text=True,

@@ -12,11 +12,12 @@ before interpreting dated reports (`*-202610*.md`, `*-202611*.md`).
 `main` is the maintained source and documentation baseline. It builds the
 standalone headless **OpenAI-compatible HTTP/SSE server**
 (`native/app/openai_server.h`, `native/app/qwen_api_optim.h`,
-`native/app/qwen_api_tail.inc`, `native/app/direct_gpu_bundle_io.inc`,
-`native/app/ps5_*.comp`, `tools/build_openai_api_server.py`) targeting dedicated
+`native/app/qwen_api_tail.inc`, `native/app/qwen_vk_fused_hooks.inc`,
+`native/app/direct_gpu_bundle_io.inc`, `native/app/ps5_*.comp`,
+`tools/build_openai_api_server.py`) targeting dedicated
 PS5 Title `PPSA99191` (`PS5 Qwen Flash Next`, fixed model `qwen3.8-flash-next`,
 `n_ctx = 2048`) under default runtime arm
-**`c2_c6_wave64_router_qsa_pairs_primary_preadv`**.
+**`f1_f2_f4_wave64_fusion_ub128_async_uma64m`**.
 
 Complete optimization history, stage-by-stage comparisons, and excluded
 candidates live in [performance and validation](docs/performance.md) and
@@ -40,7 +41,7 @@ Another source review does not reopen its consumed operations.
 * Use `PS5-Vulkan-Inference`. Read its instructions/integration contract before a
   driver build or integration. Record source/profile/relink provenance. Current
   pinned selection in [`dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json):
-  `d03eaf7e66a2595517e17b1b7bbc02823625d8b0` / `cumulative-compute-gl2-cache`,
+  `9c4bcc0e56b4473007485488831e12e3cc5ac7d3` / `cumulative-compute-gl2-cache-fastwait`,
   with persistent shader/pipeline caches enabled only when isolated under Blake3
   `RADV_PS5_PROFILE_CACHE_ID` (`MESA_DISK_CACHE_DATABASE_EXCLUSIVE=1`).
 * Separate hardware constraints from application policies. Price changed

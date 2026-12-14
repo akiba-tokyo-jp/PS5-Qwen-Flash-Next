@@ -39,13 +39,46 @@
 #define QWEN_API_HAS_PS5_DIRECT_MEMORY 0
 #endif
 
+#if defined(__ELF__)
+extern "C" void qwen_load_tail_select(bool) __attribute__((weak));
+#endif
+
 namespace qwen_api_opt {
 
 inline std::atomic<bool> in_prefill{false};
+inline std::atomic<bool> in_prefill_need_last_logit{true};
+
+inline void enable_single_submit_decode_tail() noexcept {
+#if defined(__ELF__)
+    if (qwen_load_tail_select) {
+        qwen_load_tail_select(true);
+    }
+#endif
+}
+
+struct DecodeAsyncGuard {
+    std::uint8_t * ser_ptr_ = nullptr;
+    std::uint8_t prev_ = 1u;
+    DecodeAsyncGuard() noexcept {
+        if (auto * p = qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_acquire)) {
+            ser_ptr_ = p;
+            prev_ = *p;
+            *p = 0u;
+        }
+    }
+    ~DecodeAsyncGuard() {
+        if (ser_ptr_) {
+            *ser_ptr_ = prev_;
+        }
+    }
+    DecodeAsyncGuard(const DecodeAsyncGuard &) = delete;
+    DecodeAsyncGuard & operator=(const DecodeAsyncGuard &) = delete;
+};
 
 struct PrefillGuard {
     std::uint8_t * ser_ptr_ = nullptr;
-    explicit PrefillGuard(std::size_t batch_tokens = 0) noexcept {
+    explicit PrefillGuard(std::size_t batch_tokens = 0, bool need_last_logit = true) noexcept {
+        in_prefill_need_last_logit.store(need_last_logit, std::memory_order_relaxed);
         in_prefill.store(true, std::memory_order_relaxed);
         if (batch_tokens >= 4) {
             if (auto * p = qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_acquire)) {
@@ -60,6 +93,7 @@ struct PrefillGuard {
     ~PrefillGuard() {
         if (ser_ptr_) *ser_ptr_ = 1u;
         in_prefill.store(false, std::memory_order_relaxed);
+        in_prefill_need_last_logit.store(true, std::memory_order_relaxed);
     }
     PrefillGuard(const PrefillGuard &) = delete;
     PrefillGuard & operator=(const PrefillGuard &) = delete;
@@ -248,13 +282,14 @@ struct PrefixCacheStats {
 extern "C" int32_t __real_llama_process(llama_context *, llama_process_type, llama_batch_ext *);
 
 extern "C" int32_t __wrap_llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
+    const bool need_last = qwen_api_opt::in_prefill_need_last_logit.load(std::memory_order_relaxed);
     if (type != LLAMA_PROCESS_TYPE_DECODE || !qwen_api_opt::in_prefill.load(std::memory_order_relaxed) ||
-        !batch || batch->tokens.size() <= 1) {
+        !batch || batch->tokens.empty() || (batch->tokens.size() == 1 && need_last)) {
         return __real_llama_process(ctx, type, batch);
     }
     const std::size_t count = batch->tokens.size();
     for (std::size_t i = 0; i < count; ++i) {
-        if (!llama_batch_ext_set_output_logits(batch, int32_t(i), i + 1 == count)) {
+        if (!llama_batch_ext_set_output_logits(batch, int32_t(i), need_last && (i + 1 == count))) {
             throw std::runtime_error("Prefill output selection failed");
         }
     }
@@ -1175,9 +1210,14 @@ struct PrefixCacheHelper {
                 if (want_tail_capture && i < tail_canon_pos && i + step_limit > tail_canon_pos) {
                     step_limit = tail_canon_pos - i;
                 }
-                const auto count = std::uint32_t(std::min<std::size_t>(engine.prefill_tokens_, step_limit));
+                std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
+                if (raw_count > chunk) {
+                    raw_count = (raw_count / chunk) * chunk;
+                }
+                const auto count = std::uint32_t(raw_count);
+                const bool is_final_prompt_step = (i + count >= prompt_len);
                 {
-                    qwen_api_opt::PrefillGuard pg(count);
+                    qwen_api_opt::PrefillGuard pg(count, is_final_prompt_step);
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
                 engine.position_ += count;
@@ -1290,7 +1330,7 @@ extern "C" std::uint64_t __wrap__ZN8qwen_app18DeviceBufferBudget7reserveEm(
     std::uint64_t bytes)
 {
     constexpr std::uint64_t kOrigCap     = 6199160832ull;
-    constexpr std::uint64_t kExpandedCap = 6627000320ull;
+    constexpr std::uint64_t kExpandedCap = 6912212992ull;
     constexpr std::uint64_t kExtra       = kExpandedCap - kOrigCap;
     constexpr std::uint64_t kSingleCap   = 2147483648ull;
     constexpr std::uint64_t kQuantum     = (2ull << 20);

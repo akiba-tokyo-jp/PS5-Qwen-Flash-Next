@@ -26,7 +26,7 @@ import resident_upload_copy
 from shader_storage import elf_objects
 
 DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-fastwait-d60e61b0912be4415c6a2574"
-DEFAULT_ARM = "a2_a3_persistent_desc_spinkick_moe3968"
+DEFAULT_ARM = "f1_f2_f4_wave64_fusion_ub128_async_uma64m"
 
 IMPORT_STUBS = (
     "libSceAgc.so",
@@ -83,6 +83,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_post_submit_stats(std::uint64_t * out_stats);',
         'extern "C" __attribute__((weak)) void qwen_vk_desc_cache_stats(std::uint64_t * out4) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_vk_prewarm_persistent_descriptors() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_gdn_fused_stats(std::uint64_t * out3) noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -227,7 +228,7 @@ def transform_candidate_entry(
     ])
     new_ctx = "\n".join([
         "        std::uint32_t configured_n_ctx = qwen_app::first_context_tokens;",
-        "        std::uint32_t configured_prefill_tokens = 32u;",
+        "        std::uint32_t configured_prefill_tokens = 128u;",
         "        std::uint32_t target_moe_slots = 3968u;",
         "        try {",
         '            std::ifstream app_cfg(cfg_arg);',
@@ -258,7 +259,7 @@ def transform_candidate_entry(
         "            configured_n_ctx, cache_bytes, prefill_tokens);",
         "        ctx_params.n_rs_seq = 0;",
         "        ctx_params.moe_cache_size = expanded_cache_bytes;",
-        "        ctx_params.n_batch = configured_prefill_tokens;",
+        "        ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, 256u);",
         "        ctx_params.n_ubatch = configured_prefill_tokens;",
         "        const auto qwen_d2_t_ctx0 = std::chrono::steady_clock::now();",
         "        context = llama_init_from_model(model, ctx_params);",
@@ -521,6 +522,10 @@ def build_link_command(
         for wrap_flag in (
             "--wrap=ggml_backend_sched_graph_compute_async",
             "--wrap=_Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context",
+            "--wrap=_Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorPS6_",
+            "--wrap=_Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
+            "--wrap=_Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
+            "--wrap=_Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_",
         ):
             if wrap_flag not in ld:
                 ld.insert(1, wrap_flag)
@@ -719,6 +724,113 @@ def make_ps5_compute_shader_specs() -> list[tuple[str, str, dict[str, str], bool
         ("rms_norm_mul_add_f32", "ps5_rms_norm.comp", {**base_f32, "B_TYPE": "float", "RMS_NORM_ADD_FUSION": "1"}, True),
         ("l2_norm_f32", "ps5_l2_norm.comp", dict(base_f32), True),
         ("sum_rows_f32", "ps5_sum_rows.comp", dict(base_f32), True),
+        (
+            "mul_mat_vec_q8_0_f32_f32_subgroup",
+            "ps5_q8_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_Q8_0": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_q4_0_f32_f32_subgroup_no_shmem",
+            "ps5_q4_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_Q4_0": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_q4_0_f32_f32_subgroup",
+            "ps5_q4_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_Q4_0": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_id_q2_0_f32_f32_subgroup_no_shmem",
+            "ps5_q2_0_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "MUL_MAT_ID": "1",
+                "DATA_A_Q2_0": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_id_q2_k_f32_f32_subgroup_no_shmem",
+            "ps5_q2_k_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "MUL_MAT_ID": "1",
+                "DATA_A_Q2_K": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_f32_f32_f32_subgroup_no_shmem",
+            "ps5_f32_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_F32": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD_NO_SHMEM": "1",
+            },
+            True,
+        ),
+        (
+            "mul_mat_vec_f32_f32_f32_subgroup",
+            "ps5_f32_vec.comp",
+            {
+                "FLOAT_TYPE": "float",
+                "FLOAT_TYPEV2": "vec2",
+                "DATA_A_F32": "1",
+                "B_TYPE": "float",
+                "B_TYPEV2": "vec2",
+                "B_TYPEV4": "vec4",
+                "D_TYPE": "float",
+                "USE_SUBGROUP_ADD": "1",
+            },
+            True,
+        ),
     ])
     return specs
 
@@ -750,6 +862,10 @@ def build_ps5_compute_shader_objects(
         "ps5_rms_norm.comp",
         "ps5_l2_norm.comp",
         "ps5_sum_rows.comp",
+        "ps5_q4_0_vec.comp",
+        "ps5_q2_0_vec.comp",
+        "ps5_q2_k_vec.comp",
+        "ps5_f32_vec.comp",
     ):
         shutil.copy2(app_inc / custom_shader, spv_dir / custom_shader)
 
@@ -879,6 +995,61 @@ def build_ps5_compute_shader_objects(
     if res_pr.returncode != 0:
         raise RuntimeError(f"PS5 shader provider compile failed ({res_pr.returncode}):\n{res_pr.stderr[-2000:]}")
     return prov_obj, assets_obj
+
+
+def build_ps5_gdn_fused_spv_header(
+    workspace: Path,
+    app_inc: Path,
+    out_dir: Path,
+    env: dict[str, str],
+) -> Path:
+    """Compile and SPIR-V-validate the 3 fused PS5 gfx1013 Wave64 GDN compute shaders into qwen_gdn_fused_spv.h."""
+    glslc = workspace / "toolchain/shaderc-clang64/clang64/bin/glslc.exe"
+    spirv_val = workspace / "toolchain/msys-clang64/clang64/bin/spirv-val.exe"
+    spv_dir = out_dir / "ps5_gdn_shaders"
+    spv_dir.mkdir(parents=True, exist_ok=True)
+
+    fused_kernels = (
+        ("qwen_ps5_gdn_gates_spv", "ps5_gdn_gates.comp"),
+        ("qwen_ps5_gdn_inplace_spv", "ps5_gdn_inplace.comp"),
+        ("qwen_ps5_rms_norm_gated128_spv", "ps5_rms_norm_gated128.comp"),
+    )
+    lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
+    for sym, fname in fused_kernels:
+        src_path = app_inc / fname
+        spv_path = spv_dir / f"{fname}.spv"
+        rc = subprocess.run(
+            [str(glslc), "-fshader-stage=compute", "--target-env=vulkan1.2", "-O", str(src_path), "-o", str(spv_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+        if rc.returncode != 0 or rc.stderr.strip():
+            raise RuntimeError(f"glslc failed for {fname}: rc={rc.returncode}\n{rc.stderr}")
+        rv = subprocess.run(
+            [str(spirv_val), "--target-env", "vulkan1.2", str(spv_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        if rv.returncode != 0:
+            raise RuntimeError(f"spirv-val failed for {fname}:\n{rv.stderr}")
+        raw = spv_path.read_bytes()
+        if len(raw) == 0 or len(raw) % 4 != 0:
+            raise RuntimeError(f"Invalid SPIR-V word alignment for {fname}: {len(raw)}")
+        words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
+        word_str = ", ".join(f"0x{w:08x}u" for w in words)
+        lines.append(f"static const uint32_t {sym}[{len(words)}] = {{ {word_str} }};")
+        lines.append(f"static constexpr size_t {sym}_bytes = sizeof({sym});")
+        lines.append("")
+
+    hdr_path = out_dir / "qwen_gdn_fused_spv.h"
+    hdr_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    return hdr_path
 
 
 def transform_cache_direct_bundle_io(cache_text: str) -> str:
@@ -1567,12 +1738,30 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "",
         'extern "C" __attribute__((visibility("default"))) void qwen_reset_vk_serialized_flops_cap() noexcept {',
         "    ggml_backend_vk_context * vk_ctx = g_qwen_registered_vk_ctx.load(std::memory_order_acquire);",
-        "    if (vk_ctx != nullptr && vk_ctx->device && vk_ctx->device->serialize_submissions) {",
+        "    if (vk_ctx != nullptr && vk_ctx->device) {",
         "        if (vk_ctx->last_total_flops != 0) {",
         "            vk_ctx->last_total_flops = 0;",
         "            g_qwen_flops_cap_resets.fetch_add(1, std::memory_order_relaxed);",
         "        }",
         "    }",
+        "}",
+        "",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_vk_backend_is_gpu_idle(ggml_backend_t backend) noexcept {',
+        "    if (!backend) return false;",
+        "    ggml_backend_vk_context * vk_ctx = g_qwen_registered_vk_ctx.load(std::memory_order_acquire);",
+        "    if (!vk_ctx || backend->context != vk_ctx || !vk_ctx->device) return false;",
+        "    std::lock_guard<std::recursive_mutex> guard(vk_ctx->device->mutex);",
+        "    const bool transfer_idle = !vk_ctx->device->async_use_transfer_queue ||",
+        "                               (vk_ctx->transfer_semaphore_last_submitted == vk_ctx->transfer_semaphore.value);",
+        "    return vk_ctx->compute_ctx.expired() &&",
+        "           vk_ctx->transfer_ctx.expired() &&",
+        "           !vk_ctx->submit_pending &&",
+        "           !vk_ctx->almost_ready_fence_pending &&",
+        "           transfer_idle &&",
+        "           vk_ctx->compute_cmd_pool.buffers_in_use() == 0 &&",
+        "           vk_ctx->transfer_cmd_pool.buffers_in_use() == 0 &&",
+        "           vk_ctx->device->compute_queue->cmd_pool.buffers_in_use() == 0 &&",
+        "           vk_ctx->device->transfer_queue->cmd_pool.buffers_in_use() == 0;",
         "}",
         "",
         'extern "C" __attribute__((visibility("default"))) uint64_t qwen_vk_flops_cap_reset_count() noexcept {',
@@ -1606,7 +1795,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    const bool resident_load_active = (&qwen_app_resident_GPU_load_copy && qwen_app_resident_GPU_load_copy());",
         "    if (!resident_load_active &&",
         "        src && src->device && src->device->uma && src->ptr != nullptr && dst != nullptr &&",
-        "        width > 0 && height > 0 && width <= (1u << 20) / height &&",
+        "        width > 0 && height > 0 && width <= ggml_app_transfer_limit / height &&",
         "        ((src->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==",
         "         (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)))",
         "    {",
@@ -1650,7 +1839,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "                    }",
         "                    _mm_sfence();",
         "                }",
-        "                if (src->device->serialize_submissions && vk_ctx->last_total_flops != 0) {",
+        "                if (vk_ctx->last_total_flops != 0) {",
         "                    vk_ctx->last_total_flops = 0;",
         "                    g_qwen_flops_cap_resets.fetch_add(1, std::memory_order_relaxed);",
         "                }",
@@ -1676,7 +1865,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "",
         "namespace {",
         "constexpr uint32_t kQwenPrefillDescBase = 4096u;",
-        "constexpr uint32_t kQwenTotalPrewarmedDescSets = 8192u;",
+        "constexpr uint32_t kQwenTotalPrewarmedDescSets = 16384u;",
         "thread_local bool g_qwen_vk_preserve_desc = false;",
         "static std::atomic<uint64_t> g_qwen_vk_prefill_batches{0};",
         "static std::atomic<uint64_t> g_qwen_vk_decode_passes{0};",
@@ -1743,6 +1932,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "            ggml_backend_synchronize(owner->backend());",
         "            const bool is_dec = qwen_app_route_is_decode();",
         "            const uint32_t base = is_dec ? 0u : kQwenPrefillDescBase;",
+        "            vk_ctx->last_total_flops = 0;",
         "            vk_ctx->descriptor_set_idx = base;",
         "            vk_ctx->pipeline_descriptor_set_requirements = base;",
         "            if (base > 0u) {",
@@ -1758,7 +1948,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "}",
         "",
     ])
-    return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath") + persistent_desc_block
+    return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath") + persistent_desc_block + '\n#include "qwen_vk_fused_hooks.inc"\n'
 
 
 def build_vk_buffers_compile_command(
@@ -2328,6 +2518,149 @@ def transform_model_graph_zero_copy_decode_views(post_trunk_text: str) -> str:
     return _require_replace(out, old_qsa_pool, new_qsa_pool, "qsa_pool_nnew1_elide_cont")
 
 
+def transform_model_graph_wave64_gdn_fusion(post_trunk_text: str) -> str:
+    """Fuse 128-thread Gated RMSNorm (2->1 dispatch), GDN scalar gates (3->1 dispatch),
+    and in-place state-updating GDN (-225 MiB/tok GDDR6 copy traffic + -36 CPY dispatches/tok)."""
+    old_norm_gated = "\n".join([
+        "    ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);",
+        "    ggml_tensor * gated = ggml_sigmoid(ctx0, gate);",
+        "",
+        "    return ggml_mul(ctx0, normalized, gated);",
+    ])
+    new_norm_gated = "\n".join([
+        "    if (input->type == GGML_TYPE_F32 && weights && weights->type == GGML_TYPE_F32 &&",
+        "        gate && gate->type == GGML_TYPE_F32 && input->ne[0] == 128 && weights->ne[0] == 128 &&",
+        "        ggml_is_contiguous(input) && ggml_is_contiguous(weights) && gate->nb[0] == sizeof(float)) {",
+        "        ggml_tensor * rng = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, input->ne[0], input->ne[1], input->ne[2], input->ne[3]);",
+        "        rng->op = GGML_OP_UPSCALE;",
+        "        rng->op_params[0] = 0;",
+        "        const float eps_v = hparams.f_norm_rms_eps;",
+        "        std::memcpy(&rng->op_params[1], &eps_v, sizeof(float));",
+        "        rng->src[0] = input;",
+        "        rng->src[1] = weights;",
+        "        rng->src[2] = gate;",
+        '        ggml_format_name(rng, "qwen_rng_128_%d", layer);',
+        "        return rng;",
+        "    }",
+        "    ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);",
+        "    ggml_tensor * gated = ggml_sigmoid(ctx0, gate);",
+        "",
+        "    return ggml_mul(ctx0, normalized, gated);",
+    ])
+    out = _require_replace(post_trunk_text, old_norm_gated, new_norm_gated, "wave64_fuse_norm_gated128")
+
+    old_gdn_gates = "\n".join([
+        "    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);",
+        '    cb(beta, "beta", il);',
+        "",
+        "    beta = ggml_sigmoid(ctx0, beta);",
+        '    cb(beta, "beta_sigmoid", il);',
+        "    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);",
+        '    cb(alpha, "alpha", il);',
+        "",
+        "    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);",
+        "    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);",
+        '    cb(alpha_softplus, "a_softplus", il);',
+        "",
+        "    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus",
+        '    cb(gate, "gate", il);',
+        "",
+        "    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);",
+    ])
+    new_gdn_gates = "\n".join([
+        "    ggml_tensor * gate = nullptr;",
+        "    if (beta->type == GGML_TYPE_F32 && alpha->type == GGML_TYPE_F32 &&",
+        "        model.layers[il].ssm_dt->type == GGML_TYPE_F32 && model.layers[il].ssm_a->type == GGML_TYPE_F32 &&",
+        "        num_v_heads <= 64) {",
+        "        ggml_tensor * gt_out = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, num_v_heads, n_seq_tokens, n_seqs, 2);",
+        "        gt_out->op = GGML_OP_UPSCALE;",
+        "        gt_out->op_params[0] = 0;",
+        "        gt_out->src[0] = beta;",
+        "        gt_out->src[1] = alpha;",
+        "        gt_out->src[2] = model.layers[il].ssm_dt;",
+        "        gt_out->src[3] = model.layers[il].ssm_a;",
+        '        ggml_format_name(gt_out, "qwen_gdn_gt_%d", il);',
+        "        const size_t plane_bytes = static_cast<size_t>(num_v_heads * n_seq_tokens * n_seqs) * sizeof(float);",
+        "        beta = ggml_view_4d(ctx0, gt_out, 1, num_v_heads, n_seq_tokens, n_seqs,",
+        "                sizeof(float), static_cast<size_t>(num_v_heads) * sizeof(float),",
+        "                static_cast<size_t>(num_v_heads * n_seq_tokens) * sizeof(float), 0);",
+        "        gate = ggml_view_4d(ctx0, gt_out, 1, num_v_heads, n_seq_tokens, n_seqs,",
+        "                sizeof(float), static_cast<size_t>(num_v_heads) * sizeof(float),",
+        "                static_cast<size_t>(num_v_heads * n_seq_tokens) * sizeof(float), plane_bytes);",
+        "    } else {",
+        "        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);",
+        "        beta = ggml_sigmoid(ctx0, beta);",
+        "        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);",
+        "        ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);",
+        "        ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);",
+        "        gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);",
+        "        gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);",
+        "    }",
+    ])
+    out = _require_replace(out, old_gdn_gates, new_gdn_gates, "wave64_fuse_gdn_gates")
+
+    old_gdn_call = "    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);"
+    new_gdn_call = "\n".join([
+        "    ggml_tensor * output = nullptr;",
+        "    if (cparams.n_rs_seq == 0 && cparams.fused_gdn_ar && cparams.fused_gdn_ch &&",
+        "        head_v_dim == 128 && head_k_dim == 128 && gate->ne[0] == 1 &&",
+        "        q_conv->type == GGML_TYPE_F32 && v_conv->type == GGML_TYPE_F32 &&",
+        "        state->type == GGML_TYPE_F32 && ssm_states_all->type == GGML_TYPE_F32) {",
+        "        const auto kv_head = mctx_cur->get_head();",
+        "        ggml_tensor * ssm_state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs,",
+        "                ssm_states_all->nb[1], kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all));",
+        "        output = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);",
+        "        output->op = GGML_OP_UPSCALE;",
+        "        output->op_params[0] = 0;",
+        "        output->src[0] = q_conv;",
+        "        output->src[1] = k_conv;",
+        "        output->src[2] = v_conv;",
+        "        output->src[3] = gate;",
+        "        output->src[4] = beta;",
+        "        output->src[5] = state;",
+        "        output->src[6] = ssm_state_dst;",
+        '        ggml_format_name(output, "qwen_gdn_ip_%d", il);',
+        "        res->add_fused_node({ n_seq_tokens == 1 ? LLM_FUSED_OP_GDN_AR : LLM_FUSED_OP_GDN_CH, output, il });",
+        "    } else {",
+        "        output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);",
+        "    }",
+    ])
+    return _require_replace(out, old_gdn_call, new_gdn_call, "wave64_gdn_inplace_state_update")
+
+
+def transform_model_graph_skip_zero_output_head(post_trunk_text: str) -> str:
+    """Skip inp_out_ids, hc_head_mix, and 357.6 MB Q4_0 model.output matvec on non-final prefill batches (n_outputs == 0)."""
+    out = _require_replace(
+        post_trunk_text,
+        "    ggml_tensor * inp_pos     = build_inp_pos();\n"
+        "    ggml_tensor * inp_out_ids = build_inp_out_ids();\n\n"
+        "    // the wide residual starts as hc identical copies of the embedding",
+        "    ggml_tensor * inp_pos     = build_inp_pos();\n"
+        "    ggml_tensor * inp_out_ids = n_outputs > 0 ? build_inp_out_ids() : nullptr;\n\n"
+        "    // the wide residual starts as hc identical copies of the embedding",
+        "guard_trunk_inp_out_ids",
+    )
+    out = _require_replace(
+        out,
+        "    res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);\n"
+        '    cb(res->t_h_nextn, crop_hidden ? "h_nextn_full" : "h_nextn", -1);\n'
+        "    ggml_build_forward_expand(gf, res->t_h_nextn);\n\n"
+        "    if (crop_after_nextn(inp_out_ids) || (inp_out_ids && n_outputs < n_tokens)) {",
+        "    res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);\n"
+        '    cb(res->t_h_nextn, crop_hidden ? "h_nextn_full" : "h_nextn", -1);\n'
+        "    ggml_build_forward_expand(gf, res->t_h_nextn);\n"
+        "    if (n_outputs == 0) {\n"
+        "        if (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) {\n"
+        "            res->t_h_nextn = nullptr;\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n\n"
+        "    if (crop_after_nextn(inp_out_ids) || (inp_out_ids && n_outputs < n_tokens)) {",
+        "early_return_zero_outputs_trunk",
+    )
+    return out
+
+
 def build_model_graph_compile_command(
     orig_command: list[str],
     model_graph_obj: Path,
@@ -2584,6 +2917,7 @@ def main() -> None:
         "ple_precast_fusion.inc",
         "moe_residency_codec.h",
         "resident_output_q8_cache_reset.h",
+        "qwen_vk_fused_hooks.inc",
     ):
         shutil.copy2(app_inc / header_name, api_overlay / header_name)
 
@@ -2666,9 +3000,13 @@ def main() -> None:
     p1_providers = json.loads(p1_providers_json.read_text(encoding="utf-8"))
     post_trunk_out = out_dir / "qwen_api_qwen4exp.post-trunk.cpp"
     post_trunk_out.write_text(
-        transform_model_graph_zero_copy_decode_views(
-            transform_model_graph_qsa_and_decode_pairs(
-                transform_model_graph_ple_fusion(p1_post_trunk_src.read_text(encoding="utf-8"))
+        transform_model_graph_skip_zero_output_head(
+            transform_model_graph_wave64_gdn_fusion(
+                transform_model_graph_zero_copy_decode_views(
+                    transform_model_graph_qsa_and_decode_pairs(
+                        transform_model_graph_ple_fusion(p1_post_trunk_src.read_text(encoding="utf-8"))
+                    )
+                )
             )
         ),
         encoding="utf-8",
@@ -2706,6 +3044,7 @@ def main() -> None:
     ps5_shader_objs = build_ps5_compute_shader_objects(
         workspace, llama_src, app_inc, shader_loc_path, out_dir, env
     )
+    build_ps5_gdn_fused_spv_header(workspace, app_inc, out_dir, env)
 
     vk_override = next(
         x for x in orig_link_rec["bounded_model_source_overrides"]["objects"]

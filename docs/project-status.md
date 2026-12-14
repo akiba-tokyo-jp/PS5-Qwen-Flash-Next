@@ -21,8 +21,8 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Activations and KV/recurrent state | Floating point; original F32 input policy |
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,968 (`+256` slots / `+384 MiB` across the 3 Direct-RAM banks, each `<= 1.987 GiB < 2.00 GiB`; retained across requests + persisted in `"QWMOER01"` `moe-residency.bin` and LBA-sorted `QD=8` zero-copy `preadv` pre-warmed `3,731 / 3,968` slots in `~1.87 s` at startup) |
-| Sequence / prefix state cache | Self-sizing (up to 6-slot) PS5 Direct-memory `ModelCheckpoint` cache (strict 1 GiB OS Direct reserve floor, `1,175.2 MiB` free Direct memory after 17 requests, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence) |
-| Steady-state serving path | `a2_a3_persistent_desc_spinkick_moe3968` (3,968-slot Direct-RAM MoE SLRU pool + startup-prewarmed `8,192`-set dual-partition persistent `VkDescriptorSet` cache across all 49 intra-pass splits + `1.0 ms` unlocked atomic AGC kick-thread spin-polling + `cumulative-compute-gl2-cache-fastwait` `32x pause` / `50 us` micro-sleep fence pacing, built on `g1_g4_inplace_rs_and_zero_copy_views`, `c2_c6_wave64_router_qsa_pairs_primary_preadv`, `p3_p4b_ssd_prefix_and_hot_moe_prewarm` and `m2b2_zero_split_exact_gpu_router`) |
+| Sequence / prefix state cache | Self-sizing (4 active slots under `n_batch = 256, n_ubatch = 128`, up to 6 slots) PS5 Direct-memory `ModelCheckpoint` cache (strict 1 GiB OS Direct reserve floor, `1,038.9 MiB` free Direct memory and `419.0 MiB` free Flexible memory after 17 requests, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`canon_chunk = 128`, `100 ms` `on_server_idle` background persistence) |
+| Steady-state serving path | `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (25 SPIR-V-validated Wave64 shaders including 3 fused GDN Wave64 compute pipelines `ps5_gdn_inplace.comp`, `ps5_gdn_gates.comp`, and `ps5_rms_norm_gated128.comp` + Wave64 `Q4_0`/`Q2_0`/`Q2_K`/`F32`/`Q8_0` matvecs + layer-major `n_batch = 256, n_ubatch = 128` multi-chunk prefill with zero-node canonical-32 attention/matmul slicing and zero-intermediate-LM-head skip + single-submit async decode overlap + 64 MiB direct UMA non-temporal read + zero runtime FLOP splits + idle `slot_map` sync elision + startup-prewarmed `16,384`-set dual-partition persistent `VkDescriptorSet` cache + 3,968-slot Direct-RAM MoE SLRU pool, built on `a2_a3_persistent_desc_spinkick_moe3968`) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `9c4bcc0e…`, selected `cumulative-compute-gl2-cache-fastwait` |
@@ -81,20 +81,36 @@ selective worker wakeup and contiguous-LBA striping (`C6`, merged as
 saving ~235 MiB/token GDDR6 state copies and 109 `get_rows` dispatches) and
 decode zero-copy `GGML_OP_CONT` elision across `build_hc_mix`, `build_ple`, and
 `build_qsa_sel` (`G4`, saving 444 `CPY` dispatches/token, merged as
-`g1_g4_inplace_rs_and_zero_copy_views`)
+`g1_g4_inplace_rs_and_zero_copy_views`), persistent `VkDescriptorSet` caching +
+AGC spin-kick + 3,968-slot Direct-RAM MoE SLRU expansion (`A2` + `A3`, merged as
+`a2_a3_persistent_desc_spinkick_moe3968`), and finally 3 fused Wave64 Gated
+DeltaNet compute pipelines (`ps5_gdn_inplace.comp` eliminating ~225 MiB/token GDN
+recurrent-state copy + 36 `CPY` dispatches, `ps5_gdn_gates.comp`, and
+`ps5_rms_norm_gated128.comp`) + Wave64 `Q4_0`/`Q2_0`/`Q2_K`/`F32` matvec shaders
+(`F1`, 25 total PS5 Wave64 shaders), layer-major `n_batch = 256, n_ubatch = 128`
+multi-chunk prefill with zero-node canonical-32 in-place slice dispatch and
+zero-intermediate-LM-head skip (`F2`, cutting MoE routing/SSD barrier transitions
+4x on long prompts while preserving 0-ULP canonical-32 precision), and
+single-submit async decode overlap + 64 MiB UMA direct non-temporal read + zero
+runtime FLOP splits + idle `slot_map` sync elision + `16,384` persistent
+`VkDescriptorSet`s (`F4`, merged as `f1_f2_f4_wave64_fusion_ub128_async_uma64m`)
 were adopted after demonstrating post-restart cold-RAM exact-prefix recovery in
 **84.6-88.2 ms vs 9,915.9-10,209.9 ms (~115-120x faster)**, cold-SSD-prefix
-`R0_cold` prefill reduction (**4,073.6 -> 3,122.1-3,124.8 ms**, **-23.3%**, startup
-pre-warm **3,491 / 3,712 slots = 5.11 GiB in 1.71 s at ~3.07 GB/s** with
-`fallback_bundles = 0`), 761-token `LP2` prefill acceleration (**28,208.4 ms /
-26.98 tok/s**), and ~108-140% exact-prefix decode throughput gains over
-`2_prefix_reuse` (Direct-RAM exact-prefix **32.445-32.723 / 31.573 tok/s**,
-0-miss warm **36.082-36.434 tok/s**, single-turn mean **21.537-22.273 tok/s**,
-warm/exact mean **26.845-28.657 tok/s**, multi-turn mean **17.677-18.036 tok/s**
-with **3,663.6-3,671.1 ms** steady-state 12-slot SSD follow-up prefill, suite
-total **108,722.1 ms** cold SSD prefix / **86,900.3 ms** steady-state 12-slot
-warm SSD prefix)
-with **17/17** exact greedy token parity and clean in-place restart stability.
+`R0_cold` prefill reduction (**4,073.6 -> 2,683.9-2,698.0 ms**, **-34.1%**, startup
+pre-warm **3,728-3,731 / 3,968 slots = 5.47 GiB in ~1.83 s** with
+`fallback_bundles = 0`), 246-token `R3_long_retained` prefill reduction
+(**9,537.7 -> 8,300.0-8,339.2 ms**, **-12.6% to -13.0%**), 761-token `LP2` prefill
+acceleration (**27,308.4 -> 21,877.0-21,903.9 ms / 34.74-34.79 tok/s**, **+24.6% to
++24.8%**), Cohort B cold-SSD follow-up prefill reduction (**16,375.0 ->
+14,454.0-14,460.3 ms**, **-11.7%**; steady-state warm-SSD **6,121.1 ms**), and
+**34.428-34.664 / 32.578-33.035 tok/s** Direct-RAM exact-prefix decode (`R2` / `R4`,
+**39.861 / 38.891 tok/s** 0-miss warm, single-turn mean **22.537-22.617 tok/s**,
+warm/exact mean **28.146-28.335 tok/s**, multi-turn mean **18.472-18.568 tok/s**,
+suite total **95,061.6-95,101.9 ms** cold SSD prefix [**`-9,848.3 to -9,888.7 ms /
+-9.38% to -9.42%`** vs `a2_a3`] / **81,911.1 ms** steady-state warm SSD prefix
+[**`-5,052.9 ms / -5.81%`** vs `a2_a3`])
+with **17/17** exact greedy token parity, `137 / 137` warm RADV shader hits (`0`
+misses), `0` runtime `vk_flop_splits`, and clean in-place restart stability.
 Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
 freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
 1-pass CPU greedy sampler (`2a2_direct_greedy_sampler`), SSD next-layer
@@ -138,8 +154,21 @@ above the 7,374-page OS Direct reserve floor after the 6-slot RAM prefix cache),
 elision of initial `/40` prefill mid-layer FLOP splits
 (`d8_zero_prefill_midlayer_flop_splits`), unrolled `59.9 KiB` `topk_moe` SPIR-V
 exceeding RDNA2's 32 KiB SQC I-cache (`d9_spillfree_topk_and_wave64_q4_0_vec`),
-and near-tie resident logit bias (`r10_neartie_logit_bias_and_commit_skip`,
-`< 15` parity-safe swaps at `99.4-99.5%` SLRU hit rate)
+near-tie resident logit bias (`r10_neartie_logit_bias_and_commit_skip`,
+`< 15` parity-safe swaps at `99.4-99.5%` SLRU hit rate), PM4 `PKT3_COND_EXEC`
+48-layer zero-split GPU speculative MoE chaining (`a1_cond_exec_zero_split_gpu_moe`,
+`+19,600.0 ms` from `~12.0` miss bailouts/token and per-layer CP sync stalls),
+Flexible-memory prefix offloading + 2-group 24+24-layer 6-bank 4,096-slot MoE
+partitioning (`f3_flex_compact_6bank_moe4096`, `+7,107.0 ms` vs `F2` from split
+SLRU pools and `4 -> 3` Direct RAM prefix slots), 3-way sub-bundle `preadv`
+splitting + 7-worker `PAUSE` spin-wait (`f5_subbundle_qd_spinkick_io`, `+1,199.2 ms`
+vs `F4` from single-FD FreeBSD vnode lock contention and 7-core Zen 2 CPU/L3 spin
+contention), and width-2 self-speculative decode with slot-1 GDN recurrent
+snapshot + n-gram drafter (`f6_selfspec_w2_ngram`, `44.16-45.26 tok/s` on 0-miss
+`R2`/`R4` but `2/8` smoke parity from `N=2` vs `N=1` unfused `MUL_MAT_ID_MUL` /
+`gallocr` 1-2 ULP drift and `+126.9 ms` `LP1_warm_1` regression even at `100%`
+acceptance because `ggml_vk_mul_mat_vec_id` loops `expert_i1 = 0..1` without
+sharing MoE GDDR6 bandwidth)
 were benchmarked on live HTTP workloads and
 excluded because none added consistent net speedup with 17/17 exact greedy
 parity and uncompromised multi-turn generation quality. See
