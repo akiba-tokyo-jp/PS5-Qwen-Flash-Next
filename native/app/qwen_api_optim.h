@@ -1279,3 +1279,38 @@ extern "C" QWEN_API_WEAK_SYM void qwen_app_moe_prewarm_stats(
     std::uint64_t * out_saves) noexcept;
 extern "C" QWEN_API_WEAK_SYM bool qwen_app_moe_save_residency(const char * path) noexcept;
 extern "C" QWEN_API_WEAK_SYM std::uint32_t qwen_app_moe_prewarm_residency(const char * path) noexcept;
+
+#if defined(__ELF__) && !defined(QWEN_API_OPTIM_NO_WRAP)
+// Admit up to 3,968 Direct-RAM MoE expert slots (+384 MiB across the 3 banks, each <= 1.987 GiB < 2.00 GiB)
+// while delegating all single-buffer, free-slot, and owner-thread ledger checks to the retained implementation.
+extern "C" std::uint64_t __real__ZN8qwen_app18DeviceBufferBudget7reserveEm(void * self, std::uint64_t bytes);
+
+extern "C" std::uint64_t __wrap__ZN8qwen_app18DeviceBufferBudget7reserveEm(
+    void * self,
+    std::uint64_t bytes)
+{
+    constexpr std::uint64_t kOrigCap     = 6199160832ull;
+    constexpr std::uint64_t kExpandedCap = 6627000320ull;
+    constexpr std::uint64_t kExtra       = kExpandedCap - kOrigCap;
+    constexpr std::uint64_t kSingleCap   = 2147483648ull;
+    constexpr std::uint64_t kQuantum     = (2ull << 20);
+    if (self && bytes > 0 && bytes <= kSingleCap) {
+        auto * live_ptr = reinterpret_cast<std::uint64_t *>(static_cast<std::uint8_t *>(self) + 0x30000);
+        const std::uint64_t live = *live_ptr;
+        const std::uint64_t rounded = (bytes + kQuantum - 1ull) & ~(kQuantum - 1ull);
+        if (live >= kExtra && live <= kExpandedCap && rounded <= kExpandedCap - live &&
+            (live > kOrigCap || rounded > kOrigCap - live)) {
+            *live_ptr = live - kExtra;
+            try {
+                const std::uint64_t res = __real__ZN8qwen_app18DeviceBufferBudget7reserveEm(self, bytes);
+                *live_ptr = live;
+                return res;
+            } catch (...) {
+                *live_ptr = live;
+                throw;
+            }
+        }
+    }
+    return __real__ZN8qwen_app18DeviceBufferBudget7reserveEm(self, bytes);
+}
+#endif

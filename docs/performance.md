@@ -2,7 +2,7 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`g1_g4_inplace_rs_and_zero_copy_views`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`a2_a3_persistent_desc_spinkick_moe3968`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
@@ -14,7 +14,8 @@ maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
 `m2b2_zero_split_exact_gpu_router` +
 `p3_p4b_ssd_prefix_and_hot_moe_prewarm` +
 `c2_c6_wave64_router_qsa_pairs_primary_preadv` +
-`g1_g4_inplace_rs_and_zero_copy_views`). Results come from bounded native validation and
+`g1_g4_inplace_rs_and_zero_copy_views` +
+`a2_a3_persistent_desc_spinkick_moe3968`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -648,6 +649,40 @@ overflowing RDNA2's 32 KiB SQC I-cache), and
 `+304.6 ms` — decode SLRU hit rate is already `99.42%–99.54%`, leaving `< 15`
 parity-safe miss swaps across all 17 requests while aggressive bias sacrifices
 output parity).
+
+Building cumulatively on `g1_g4_inplace_rs_and_zero_copy_views` (matched
+cold-SSD-prefix control **108,722.1 ms**, `139 / 139` warm RADV shader hits), a
+5-proposal driver & driver-engine redesign campaign (`A1`–`A5`) was audited and
+benchmarked on live PS5 hardware: Proposals ④ (separate hardware ACE/MEC queue
+beyond `libSceAgcDriver.so`'s sole `sceAgcDriverSubmitDcb` entrypoint) and ⑤A
+(`v_dot2_f32_f16` on Oberon `CHIP_GFX1013` where `has_accelerated_dot_product ==
+false`) were closed by hardware/ABI audit; Trial **`A1`** (`a1_cond_exec_zero_split_gpu_moe`,
+hardware PM4 `PKT3_COND_EXEC` 48-layer zero-split GPU speculative MoE chaining)
+achieved **17 / 17** bit-exact greedy parity (`0` GPU faults) but measured
+**128,322.1 ms** (`+19,600.0 ms / +18.03%`) and was excluded due to `~12.0` miss
+bailouts/token (`6,667` bailouts across `557` tokens re-recording ~6x more CPU
+command-stream layers) and mandatory per-layer `CS_PARTIAL_FLUSH + WB_L2 +
+PFP_SYNC_ME` CP prefetch stalls; Trial **`A2`** (`a2_only_desc_fastwait_spinkick`:
+startup-prewarmed `8,192`-set dual-partition persistent `VkDescriptorSet` cache
+across all 49 intra-pass splits + `cumulative-compute-gl2-cache-fastwait` `32x
+pause` / `50 us` micro-sleep RADV fence pacing + `1.0 ms` unlocked atomic AGC
+kick-thread spin-polling in `native/driver/kick_impl32.c`) achieved **17 / 17**
+exact parity at **108,674.7 ms** (`-47.4 ms`, `83,050` intra-pass descriptor
+resets elided) with faster decode across every cohort (Cohort A **21.701 tok/s**,
+warm-exact **27.105 tok/s**, `R2` **32.741 tok/s**, `R4` **31.944 tok/s**, `LP4`
+**19.461 tok/s**); and stacking Trial **`A3`** (**`a2_a3_persistent_desc_spinkick_moe3968`**,
+expanding the 3-bank Direct-RAM MoE SLRU pool from `3,712 -> 3,968` active slots
+`+384 MiB` with `3,731`-slot `1.87 s` startup pre-warm while `DirectBuffer::ensure`
+dynamically preserves `1,175.2 MiB >= 1,024 MiB` free OS Direct memory alongside
+the 12-slot NVMe SSD prefix store) achieved **17 / 17** exact greedy parity and
+lowered cold-SSD-prefix suite total by **`-3,771.8 ms` (`-3.47%`)** to
+**104,950.2 ms** (`R0_cold` **3,049.9–3,089.6 ms / 15.071–15.124 tok/s**, Cohort A
+mean **22.000 tok/s** cold / **22.702 tok/s** warm, warm-exact **27.355 tok/s**
+cold / **29.211 tok/s** warm, `R2` **33.077–33.227 tok/s**, 0-miss warm
+`R4_long_exact` **36.731 tok/s**, Cohort B multi-turn **18.477–18.680 tok/s** with
+`16,375.0 ms` cold-SSD follow-up prefill, and 761-token `LP2` prefill
+**27,308.4 ms / 27.87 tok/s** with `LP3`/`LP4` recovery **17.581–17.588 /
+19.280–19.513 tok/s**).
 
 ## New results
 

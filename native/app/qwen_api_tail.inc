@@ -63,7 +63,7 @@
             qwen_app_select_Q2_temporal(0);
             qwen_app_row_cache_select(true, true);
             qwen_app_protection_begin(true, true);
-            qwen_app_select_output_Q8_slots(3712);
+            qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
             llama_memory_clear(llama_get_memory(context), true);
             qwen_resident_cache_reset_stats reset_st{};
             qwen_app_reset_resident_expert_cache(&reset_st);
@@ -77,6 +77,9 @@
                                        qwen_native_driver_retain, nullptr);
             if (qwen_p4_prewarm_enabled && qwen_app_moe_prewarm_residency) {
                 (void)qwen_app_moe_prewarm_residency(qwen_p4_residency_path.c_str());
+            }
+            if (qwen_vk_prewarm_persistent_descriptors) {
+                qwen_vk_prewarm_persistent_descriptors();
             }
             qwen_native_driver_complete();
             qwen_app::configure_native_six_bank_refill(false);
@@ -236,6 +239,18 @@
                     {"bank_ptrs_verified", dios.bank_ptrs_verified}
                 };
             }
+            {
+                std::uint64_t vkd[4]{};
+                if (qwen_vk_desc_cache_stats) {
+                    qwen_vk_desc_cache_stats(vkd);
+                }
+                ex["vk_desc_cache"] = {
+                    {"prefill_batches", vkd[0]},
+                    {"decode_passes", vkd[1]},
+                    {"prewarmed_sets", vkd[2]},
+                    {"preserved_cleanups", vkd[3]}
+                };
+            }
             if (engine) {
                 if (const auto c = engine->expert_cache_metrics()) {
                     ex["expert_cache"] = {{"hits", c->hits}, {"misses", c->misses},
@@ -283,7 +298,7 @@
                 qwen_app_select_Q2_temporal(0);
                 qwen_app_row_cache_select(true, true);
                 qwen_app_protection_begin(true, true);
-                qwen_app_select_output_Q8_slots(3712);
+                qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
                 llama_memory_clear(llama_get_memory(context), true);
                 qwen_resident_cache_reset_stats reset_st{};
                 qwen_app_reset_resident_expert_cache(&reset_st);

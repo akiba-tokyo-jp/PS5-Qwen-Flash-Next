@@ -8,17 +8,17 @@
 
 Experimental **Qwen3.8-Flash-Next** inference runtime and standalone headless **OpenAI-compatible HTTP/SSE server** running natively on a single **PlayStation 5** (Title `PPSA99191`, port `8086`, `n_ctx = 2048`).
 
-Inference runs directly on the console via a pinned `llama.cpp` / GGML Vulkan backend and PS5 RADV driver, combining NVMe SSD zero-copy MoE expert streaming with a 3,712-slot GDDR6 unified-memory expert cache and a tiered Direct-RAM + NVMe SSD prefix cache. Model weights, native binaries, SDKs, and private provenance inputs are supplied separately, and committed console execution/deployment flags in [`config/development.json`](config/development.json) remain disabled. Start with the [documentation guide](docs/README.md).
+Inference runs directly on the console via a pinned `llama.cpp` / GGML Vulkan backend and PS5 RADV driver, combining NVMe SSD zero-copy MoE expert streaming with a 3,968-slot GDDR6 unified-memory expert cache and a tiered Direct-RAM + NVMe SSD prefix cache. Model weights, native binaries, SDKs, and private provenance inputs are supplied separately, and committed console execution/deployment flags in [`config/development.json`](config/development.json) remain disabled. Start with the [documentation guide](docs/README.md).
 
-### Current Runtime Architecture (`g1_g4_inplace_rs_and_zero_copy_views`)
+### Current Runtime Architecture (`a2_a3_persistent_desc_spinkick_moe3968`)
 
-* **100% Zero-Copy NVMe -> GDDR6 MoE Streaming & 3,712-Slot SLRU Pre-Warm** (`native/app/direct_gpu_bundle_io.inc`, `native/app/moe_residency_codec.h`, `native/app/scheduler_slot_maps.h`): streams `Q2_K`/`Q2_0` routed experts across all 69 bundle descriptors (`part-000..065` + 3 primary hot-expert files, `fallback_bundles = 0`) directly into canary-verified `HostVisible | HostCoherent | DeviceLocal` Vulkan cache banks via `O_DIRECT` `preadv` scatter-DMA, using main-thread stripe execution, selective `<= 8`-core per-worker wakeups, and contiguous-LBA striping. Persists hot SLRU residency (`moe-residency.bin`) and pre-warms **3,491 / 3,712 slots (5.11 GiB) in ~1.71 s (~3.07 GB/s)** at startup with single-upload `SchedulerSlotMaps` priming and unchanged slot-map skip on all-hit layers.
-* **Tiered 6-Slot Direct-RAM + 12-Slot NVMe SSD Prefix Cache** (`native/app/qwen_api_optim.h`, `native/app/openai_server.h`): caches canonical 32-token, exact-prompt, and `kpool`-aligned turn-end sequence checkpoints in PS5 Direct memory (1 GiB reserve floor) backed by an FNV-1a-verified 12-slot NVMe SSD tier (`px-00..11.bin`, persisted asynchronously on `100 ms` idle ticks with `0 ms` burst overhead), restoring 246-token exact prefixes across restarts in **~84–86 ms**.
+* **100% Zero-Copy NVMe -> GDDR6 MoE Streaming & 3,968-Slot SLRU Pre-Warm** (`native/app/direct_gpu_bundle_io.inc`, `native/app/moe_residency_codec.h`, `native/app/scheduler_slot_maps.h`, `native/app/resident_output_q8_cache_reset.h`): expands the 3-bank Direct-RAM MoE cache pool from `3,712 -> 3,968` active slots (`+256` experts / `+384 MiB`, `5.68 GiB` total, each bank `<= 1.987 GiB < 2.00 GiB`) and streams `Q2_K`/`Q2_0` routed experts across all 69 bundle descriptors (`part-000..065` + 3 primary hot-expert files, `fallback_bundles = 0`) directly into canary-verified `HostVisible | HostCoherent | DeviceLocal` Vulkan cache banks via `O_DIRECT` `preadv` scatter-DMA, using main-thread stripe execution, selective `<= 8`-core per-worker wakeups, and contiguous-LBA striping. Persists hot SLRU residency (`moe-residency.bin`) and pre-warms **3,731 / 3,968 slots (5.47 GiB) in ~1.87 s (~3.07 GB/s)** at startup with single-upload `SchedulerSlotMaps` priming and unchanged slot-map skip on all-hit layers.
+* **Tiered Self-Sizing Direct-RAM + 12-Slot NVMe SSD Prefix Cache** (`native/app/qwen_api_optim.h`, `native/app/openai_server.h`): caches canonical 32-token, exact-prompt, and `kpool`-aligned turn-end sequence checkpoints in PS5 Direct memory (dynamically admitting up to 6 RAM slots above the strict 1 GiB OS Direct reserve floor, `1,175.2 MiB` free Direct memory after 17 requests) backed by an FNV-1a-verified 12-slot NVMe SSD tier (`px-00..11.bin`, persisted asynchronously on `100 ms` idle ticks with `0 ms` burst overhead), restoring 246-token exact prefixes across restarts in **~84–88 ms**.
 * **PS5 `gfx1013` Wave64 Compute Shaders & Fused Graph Execution** (`native/app/ps5_*.comp`, `native/app/ple_precast_fusion.inc`, `tools/build_openai_api_server.py`):
   * **18 SPIR-V-validated Wave64 shaders**: 0-ULP dual-exact fused `topk_moe_f32` router, sparse-tile `matmul_id` active-column culling, uniform-Wave64 `Q8_0` `mul_mat_vec`, specialized `ncols <= 128` (2-barrier) and `ncols == 2560` (5-block VGPR-reusing, 24 KiB SPIR-V fitting RDNA2's 32 KiB SQC I-cache) `rms_norm`, `l2_norm`, and 0-barrier `sum_rows`.
   * **Graph & memory optimizations**: zero-copy in-place `build_rs` Gated DeltaNet recurrent/conv state view (`~235 MiB`/token GDDR6 copy traffic and 109 `get_rows` dispatches saved), 444 fewer `GGML_OP_CONT` (`CPY`) dispatches per decode token across `build_hc_mix`, `build_ple`, and `build_qsa_sel`, 6-node `(n_kv + 1)` single-sentinel QSA selection mask across all 12 full-attention layers, zero-copy `n_tokens == 1` joining of 6 adjacent resident `Q8_0`/`Q4_0` projection pairs (156 matvecs saved/token, 0 extra VRAM bytes), persistent F32 PLE `conv1d` tap cache, 1-row prefill logit cropping, and `n_rs_seq = 0` (+112 MiB Direct VRAM freed).
-* **Zero-Submit UMA Synchronization & Pipelined Execution** (`native/app/uma_stream_read.h`, `native/app/vk_prefill_pipeline.h`, `native/app/completed_expert_routes.cpp`, `native/app/qwen_api_tail.inc`): idle-GPU AVX2 `VMOVNTDQA` non-temporal UMA reads and synchronous `sel`/`slot_map` transfers, serialized FLOPs-cap reset keeping merged ~100-node decode layer splits in one command buffer, pipelined Vulkan submissions on multi-token (`>= 4`) prefill batches, and request-scoped GPU lifecycle/journal boundaries.
-* **PS5 RADV Compute Queue & Profile-Scoped Shader Cache** (`cumulative-compute-gl2-cache`): omits non-graphics compute queue CB/DB EOP waits and retains shared 4 MiB `GL2` across GPU-internal compute barriers, uses lightweight `BOTTOM_OF_PIPE_TS` completion `GCR`, and isolates persistent shader/pipeline caches by Blake3 `RADV_PS5_PROFILE_CACHE_ID` (**139 / 139** warm hits, `0` misses).
+* **Zero-Submit UMA Synchronization, Persistent `VkDescriptorSet` Cache & Spin-Kick Execution** (`native/app/uma_stream_read.h`, `native/app/vk_prefill_pipeline.h`, `native/driver/kick_impl32.c`, `tools/build_openai_api_server.py`, `native/app/qwen_api_tail.inc`): pre-allocates an `8,192`-set dual-partition `VkDescriptorSet` table (`Decode [0..4095]`, `Prefill [4096..8191]`) at startup and preserves `descriptor_set_idx` across all 49 intra-pass splits (~80,000 intra-pass descriptor resets elided per 17-request suite), pairs `1.0 ms` unlocked atomic AGC kick-thread spin-polling with idle-GPU AVX2 `VMOVNTDQA` non-temporal UMA reads, serialized FLOPs-cap resets, pipelined multi-token (`>= 4`) prefill submissions, and request-scoped GPU lifecycle/journal boundaries.
+* **PS5 RADV Compute Queue, Paced Micro-Sleep Fence Wait & Profile-Scoped Shader Cache** (`cumulative-compute-gl2-cache-fastwait`): paces initial `1.5 ms` fence-wait spin polling with `32x pause` and `50 us` post-spin micro-sleeps, omits non-graphics compute queue CB/DB EOP waits and retains shared 4 MiB `GL2` across GPU-internal compute barriers, uses lightweight `BOTTOM_OF_PIPE_TS` completion `GCR`, and isolates persistent shader/pipeline caches by Blake3 `RADV_PS5_PROFILE_CACHE_ID` (**139 / 139** warm hits, `0` misses).
 
 Historical optimization stages, benchmark progression, and excluded trials are documented in [performance and validation](docs/performance.md) and [project status](docs/project-status.md).
 
@@ -28,15 +28,15 @@ Measured on a single PS5 (`qwen3.8-flash-next`, `n_ctx = 2048`, 17-request HTTP 
 
 | Workload regime | Prompt / reuse | Prefill | Decode rate / suite total |
 | --- | --- | ---: | ---: |
-| First request after restart (`R0_cold`, pre-warmed MoE + warm shader cache) | 67 tok (0 reused) | **3,122.1–3,124.8 ms** | **14.613–14.692 tok/s** |
-| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,790.3–1,806.6 / 9,916.9 ms** | **18.075–18.184 / 15.841 tok/s** |
-| Exact-prefix hit in Direct RAM (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **17.9–19.4 / 20.1 ms** | **32.445–32.723 / 31.573 tok/s** (**36.082–36.434 tok/s** 0-miss warm) |
-| Post-restart cold-RAM NVMe SSD prefix hit (`R3` / `R4_long`) | 246 tok (100% SSD restored) | **84.6–88.2 ms** | **31.6–36.4 tok/s** |
-| Shared-prefix hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **1,923.6 ms** | **16.517–17.166 tok/s** |
-| Single-turn mean / warm-exact mean | 6 single-turn cases | — | **21.537 / 26.845 tok/s** (cold SSD) · **22.259–22.273 / 28.657 tok/s** (warm SSD) |
-| Interleaved 2-session multi-turn (6 turns) | 876 / 1,344 reused (1,248 warm 12-slot SSD) | **17,101.3 ms** (**3,663.6–3,671.1 ms** warm 12-slot SSD) | **17.677–18.036 tok/s** |
-| 761-token long prefill (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok -> 49 / 50 tok | **28,208.4 ms** (**26.98 tok/s**) | **17.187 / 19.268 tok/s** |
-| Full 17-request HTTP suite total | 17 requests | — | **86,900.3 ms** (steady-state 12-slot SSD) · **108,722.1 ms** (cold SSD, `-963.2 ms`) |
+| First request after restart (`R0_cold`, pre-warmed MoE + warm shader cache) | 67 tok (0 reused) | **3,049.9–3,089.6 ms** | **15.071–15.124 tok/s** |
+| Retained expert cache (`R1` / `R3_long`) | 44 / 246 tok (0 reused) | **1,740.0–1,748.0 / 9,537.7 ms** | **18.386–18.492 / 16.319 tok/s** |
+| Exact-prefix hit in Direct RAM (`R2` / `R4_long`) | 44 / 246 tok (100% reused) | **18.6–19.3 / 20.1 ms** | **33.077–33.227 / 31.853 tok/s** (**36.731 tok/s** 0-miss warm) |
+| Post-restart cold-RAM NVMe SSD prefix hit (`R3` / `R4_long`) | 246 tok (100% SSD restored) | **84.6–88.2 ms** | **31.9–36.7 tok/s** |
+| Shared-prefix hit (`R5_long_shared_prefix`) | 241 tok (192 reused) | **1,811.7 ms** | **17.136–17.674 tok/s** |
+| Single-turn mean / warm-exact mean | 6 single-turn cases | — | **22.000 / 27.355 tok/s** (cold SSD) · **22.702 / 29.211 tok/s** (warm SSD) |
+| Interleaved 2-session multi-turn (6 turns) | 876 / 1,344 reused (1,152–1,248 warm 12-slot SSD) | **16,375.0 ms** (**3,663.6–6,459.5 ms** warm SSD) | **18.477–18.680 tok/s** |
+| 761-token long prefill (`LP2`) & recovery (`LP3` / `LP4`) | 761 tok -> 49 / 50 tok | **27,308.4 ms** (**27.87 tok/s**) | **17.581–17.588 / 19.280–19.513 tok/s** |
+| Full 17-request HTTP suite total | 17 requests | — | **104,950.2 ms** (cold SSD, **`-3,771.8 ms / -3.47%`**) · **<= 86,964.0 ms** (warm SSD) |
 
 > **Measurement notes:** Decode rate is `(generated_tokens - 1) * 1000 / decode_ms`; prefill, TTFT, and whole-request latency are separate metrics, and cache regimes are not interchangeable. The runtime profile uses quantized weights (`Q2_K`/`Q2_0` routed experts and quantized resident weights) with floating-point activations/KV/recurrent state and 6-expert cache-aware routing (not unmodified BF16 inference). These cohorts are bounded single-console measurements, not a general quality or sustained-service guarantee.
 
@@ -77,7 +77,7 @@ See [getting started](docs/getting-started.md) and [architecture](docs/architect
 | --- | --- |
 | Model | `Qwen/Qwen3.8-Flash-Next` (`de4b8e4d43b917e7706784d8bb445c9af86a3540`) |
 | llama.cpp / GGML | `0a1ef309cdbb9f2024f58a38fb4c42352c5db569` |
-| PS5 Vulkan driver | `akiba-tokyo-jp/PS5-Vulkan-Inference` (`d03eaf7e66a2595517e17b1b7bbc02823625d8b0`, profile `cumulative-compute-gl2-cache`, Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader cache) |
+| PS5 Vulkan driver | `akiba-tokyo-jp/PS5-Vulkan-Inference` (`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`, profile `cumulative-compute-gl2-cache-fastwait`, Blake3 `RADV_PS5_PROFILE_CACHE_ID`-isolated persistent shader cache) |
 
 Full lock metadata: [`native/qwen_flash_next/dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json) · Driver contract: [driver integration](docs/driver-integration.md) · Maintenance: [branch policy](docs/repository-maintenance.md).
 
@@ -94,17 +94,17 @@ Project-authored code is [MIT licensed](LICENSE); model weights follow separate 
 
 1台の **PlayStation 5** 上で **Qwen3.8-Flash-Next** をネイティブ実行する実験的推論ランタイムおよびヘッドレス **OpenAI互換 HTTP/SSE APIサーバー**（Title `PPSA99191`、デフォルトポート `8086`、`n_ctx = 2048`）です。
 
-NVMe SSDからのゼロコピーMoE Expertストリーミング、GDDR6共有メモリ上の3,712スロット常駐キャッシュ、およびDirect RAM＋NVMe SSDの2階層Prefixキャッシュを組み合わせ、PS5本体上の `llama.cpp` / GGML VulkanバックエンドとPS5 RADVドライバで推論を実行します。モデル重み・実行バイナリ・SDK・非公開provenance入力は本リポジトリに含まれず、[`config/development.json`](config/development.json) の実機実行・デプロイフラグは無効のまま維持されています。詳細は [ドキュメント案内](docs/README.md) を参照してください。
+NVMe SSDからのゼロコピーMoE Expertストリーミング、GDDR6共有メモリ上の3,968スロット常駐キャッシュ、およびDirect RAM＋NVMe SSDの2階層Prefixキャッシュを組み合わせ、PS5本体上の `llama.cpp` / GGML VulkanバックエンドとPS5 RADVドライバで推論を実行します。モデル重み・実行バイナリ・SDK・非公開provenance入力は本リポジトリに含まれず、[`config/development.json`](config/development.json) の実機実行・デプロイフラグは無効のまま維持されています。詳細は [ドキュメント案内](docs/README.md) を参照してください。
 
-### 現在のランタイム構成（`g1_g4_inplace_rs_and_zero_copy_views`）
+### 現在のランタイム構成（`a2_a3_persistent_desc_spinkick_moe3968`）
 
-* **100% ゼロコピー NVMe -> GDDR6 MoEストリーミング＆3,712スロットSLRU起動プリウォーム**（`native/app/direct_gpu_bundle_io.inc`, `native/app/moe_residency_codec.h`, `native/app/scheduler_slot_maps.h`）：`part-000..065` とプライマリホットExpertファイル3本の全69 FDを捕捉し（`fallback_bundles = 0`）、`O_DIRECT` `preadv` 散布DMAで `HostVisible | HostCoherent | DeviceLocal` Vulkanキャッシュバンクへ直接転送します。メインスレッド自身のストライプ0実行・必要最小限の個別CV起床（最大8並列＝PS5物理8コア一致）・連続LBAストライピングに加え、稼働中のSLRUテーブル（`moe-residency.bin`）から起動時に **3,491 / 3,712スロット（5.11 GiB）を約1.71秒（約3.07 GB/s）** で一括プリウォームし、`SchedulerSlotMaps` の単一転送初期化および全ヒット層の転送スキップを行います。
-* **6スロット Direct RAM ＋ 12スロット NVMe SSD 階層化Prefixキャッシュ**（`native/app/qwen_api_optim.h`, `native/app/openai_server.h`）：1 GiBのDirectメモリ予備領域を保持しつつ、32トークンカノニカル境界・完全一致・`kpool` 境界Turn-endのシーケンス状態をキャッシュします。下位のFNV-1a検証付き12スロットNVMe SSDストア（`px-00..11.bin`、`100 ms` アイドル時非同期保存・推論中オーバーヘッド `0 ms`）により、プロセス再起動後でも246トークン長文Prefixを **約84〜86 ms** で即時復元します。
+* **100% ゼロコピー NVMe -> GDDR6 MoEストリーミング＆3,968スロットSLRU起動プリウォーム**（`native/app/direct_gpu_bundle_io.inc`, `native/app/moe_residency_codec.h`, `native/app/scheduler_slot_maps.h`, `native/app/resident_output_q8_cache_reset.h`）：3バンク構成のDirect-RAM MoEキャッシュを `3,712 -> 3,968` スロット（`+256` Expert / `+384 MiB`、合計 `5.68 GiB`、各バンク `<= 1.987 GiB < 2.00 GiB`）へ拡張し、`part-000..065` とプライマリホットExpertファイル3本の全69 FDを捕捉（`fallback_bundles = 0`）して `O_DIRECT` `preadv` 散布DMAで `HostVisible | HostCoherent | DeviceLocal` Vulkanキャッシュバンクへ直接転送します。メインスレッド自身のストライプ0実行・個別CV起床（最大8並列）・連続LBAストライピングに加え、稼働中のSLRUテーブル（`moe-residency.bin`）から起動時に **3,731 / 3,968スロット（5.47 GiB）を約1.87秒（約3.07 GB/s）** で一括プリウォームし、`SchedulerSlotMaps` の単一転送初期化および全ヒット層の転送スキップを行います。
+* **動的枠制御 Direct RAM ＋ 12スロット NVMe SSD 階層化Prefixキャッシュ**（`native/app/qwen_api_optim.h`, `native/app/openai_server.h`）：1 GiBのOS Directメモリ予備領域を厳守して空きDirect容量に応じたRAMスロット数を自動確保（17リクエスト完走後も `1,175.2 MiB` 空き維持）しつつ、32トークンカノニカル境界・完全一致・`kpool` 境界Turn-endのシーケンス状態をキャッシュします。下位のFNV-1a検証付き12スロットNVMe SSDストア（`px-00..11.bin`、`100 ms` アイドル時非同期保存・推論中オーバーヘッド `0 ms`）により、プロセス再起動後でも246トークン長文Prefixを **約84〜88 ms** で即時復元します。
 * **PS5 `gfx1013` Wave64 専用シェーダ群＆融合グラフ実行**（`native/app/ps5_*.comp`, `native/app/ple_precast_fusion.inc`, `tools/build_openai_api_server.py`）：
   * **SPIR-V検証済みWave64シェーダ18本**：0-ULPデュアル完全一致 `topk_moe_f32` 融合ルーター、疎タイル `matmul_id` 非アクティブ列カリング、均一Wave64 `Q8_0` `mul_mat_vec`、`ncols <= 128`（2バリア）および `ncols == 2560`（5ブロック展開・VGPR再利用・RDNA2 32 KiB SQC命令キャッシュに収まる24 KiB SPIR-V）特化 `rms_norm`、`l2_norm`、0バリア `sum_rows`。
   * **グラフ＆メモリ最適化**：`build_rs` におけるGDN再帰・畳み込み状態のゼロコピーインプレースView化（約235 MiB/トークンのGDDR6コピーと109回の `get_rows` を削減）、`build_hc_mix` / `build_ple` / `build_qsa_sel` にわたるDecode時冗長 `GGML_OP_CONT`（`CPY`）444回/トークン除去、全12層QSAフルアテンションの6ノード単一番兵 `(n_kv + 1)` マスク散布、同一入力・隣接常駐 `Q8_0`/`Q4_0` 重み6種（156ペア/トークン、追加VRAM `0 B`）のDecode時ゼロコピー結合、PLE `conv1d` 重みの永続F32キャッシュ、1行Prefillロジットクロッピング、未使用 `n_rs_seq = 0` によるDirect VRAM **+112 MiB** 解放。
-* **ゼロSubmit UMA同期＆非同期Prefillパイプライン**（`native/app/uma_stream_read.h`, `native/app/vk_prefill_pipeline.h`, `native/app/completed_expert_routes.cpp`, `native/app/qwen_api_tail.inc`）：GPUアイドル時のAVX2 `VMOVNTDQA` 非時間的UMA読み出しと `sel`／`slot_map` 直接転送、直列Decode分割境界のFLOP上限リセットによる単一コマンドバッファ実行、4トークン以上のPrefillバッチにおけるCPU記録・GPU実行オーバーラップ、およびリクエスト単位へのGPU境界・ジャーナル `fsync` 集約。
-* **PS5 RADV Computeキュー最適化＆プロファイル分離シェーダキャッシュ**（`cumulative-compute-gl2-cache`）：非グラフィックスComputeキューの不要なCB/DB EOP待機省略とバリア間の共有4 MiB `GL2` 保持、軽量 `BOTTOM_OF_PIPE_TS` 完了 `GCR`、およびBlake3 `RADV_PS5_PROFILE_CACHE_ID` で分離された永続パイプラインキャッシュ（ウォーム再起動時 **139 / 139 ヒット**・ミス `0`）。
+* **ゼロSubmit UMA同期・永続 `VkDescriptorSet` キャッシュ＆スピンKick実行**（`native/app/uma_stream_read.h`, `native/app/vk_prefill_pipeline.h`, `native/driver/kick_impl32.c`, `tools/build_openai_api_server.py`, `native/app/qwen_api_tail.inc`）：起動時に `8,192` セットの2区画 `VkDescriptorSet` テーブル（`Decode [0..4095]`・`Prefill [4096..8191]`）を事前確保して49分割フォワードパス全体で `descriptor_set_idx` を保持（17リクエストで約80,000回のリセットと大半の `vkUpdateDescriptorSets` を省略）するとともに、AGC Kickスレッドの `1.0 ms` ロックフリースピン待機、GPUアイドル時のAVX2 `VMOVNTDQA` 非時間的UMA読み出し、FLOP上限リセット、PrefillパイプラインSubmit、リクエスト単位GPU境界集約を組み合わせます。
+* **PS5 RADV Computeキュー最適化・マイクロ待機フェンス同期＆プロファイル分離シェーダキャッシュ**（`cumulative-compute-gl2-cache-fastwait`）：初期 `1.5 ms` フェンススピン時の `32x pause` ペーシングと `50 us` マイクロスリープ、非グラフィックスComputeキューのCB/DB EOP待機省略とバリア間の共有4 MiB `GL2` 保持、軽量 `BOTTOM_OF_PIPE_TS` 完了 `GCR`、およびBlake3 `RADV_PS5_PROFILE_CACHE_ID` で分離された永続パイプラインキャッシュ（ウォーム再起動時 **139 / 139 ヒット**・ミス `0`）。
 
 過去の最適化ステージの変遷・比較データ・不採用候補の記録は [performance and validation](docs/performance.md) および [project status](docs/project-status.md) を参照してください。
 
@@ -114,15 +114,15 @@ PS5実機1台における17リクエストHTTPベンチマーク計測値（`qwe
 
 | ワークロード条件 | プロンプト / 再利用トークン | Prefill 時間 | Decode 速度 / スイート総時間 |
 | --- | --- | ---: | ---: |
-| 起動直後初回リクエスト（`R0_cold`、MoEプリウォーム＋ウォームシェーダキャッシュ） | 67 tok（再利用 0） | **3,122.1〜3,124.8 ms** | **14.613〜14.692 tok/s** |
-| Retained（Expert保持・新規質問 `R1` / `R3_long`） | 44 / 246 tok（再利用 0） | **1,790.3〜1,806.6 / 9,916.9 ms** | **18.075〜18.184 / 15.841 tok/s** |
-| Direct RAM Exact-prefix ヒット（`R2` / `R4_long`） | 44 / 246 tok（100% 再利用） | **17.9〜19.4 / 20.1 ms** | **32.445〜32.723 / 31.573 tok/s**（ミス0時 **36.082〜36.434 tok/s**） |
-| 再起動直後（Direct RAM空）NVMe SSD Prefix復元ヒット（`R3` / `R4_long`） | 246 tok（SSD 100% 復元） | **84.6〜88.2 ms** | **31.6〜36.4 tok/s** |
-| Shared-prefix ヒット（`R5_long_shared_prefix`） | 241 tok（192 再利用） | **1,923.6 ms** | **16.517〜17.166 tok/s** |
-| 単発6条件 平均 / Warm・Exact 平均 | 単発 6 ケース | — | **21.537 / 26.845 tok/s**（SSD空）・**22.259〜22.273 / 28.657 tok/s**（SSDウォーム） |
-| 2セッション交互マルチターン（計6ターン） | 追従 876 / 1,344 tok 再利用（12スロットSSD定常時 1,248） | **17,101.3 ms**（12スロットSSD定常時 **3,663.6〜3,671.1 ms**） | **17.677〜18.036 tok/s** |
-| 761トークン長文Prefill（`LP2`）＆ 回復（`LP3` / `LP4`） | 761 tok -> 49 / 50 tok | **28,208.4 ms**（**26.98 tok/s**） | **17.187 / 19.268 tok/s** |
-| 17リクエスト HTTPスイート総実行時間 | 全 17 リクエスト | — | **86,900.3 ms**（12スロットSSD定常）・**108,722.1 ms**（SSD空、`-963.2 ms`） |
+| 起動直後初回リクエスト（`R0_cold`、MoEプリウォーム＋ウォームシェーダキャッシュ） | 67 tok（再利用 0） | **3,049.9〜3,089.6 ms** | **15.071〜15.124 tok/s** |
+| Retained（Expert保持・新規質問 `R1` / `R3_long`） | 44 / 246 tok（再利用 0） | **1,740.0〜1,748.0 / 9,537.7 ms** | **18.386〜18.492 / 16.319 tok/s** |
+| Direct RAM Exact-prefix ヒット（`R2` / `R4_long`） | 44 / 246 tok（100% 再利用） | **18.6〜19.3 / 20.1 ms** | **33.077〜33.227 / 31.853 tok/s**（ミス0時 **36.731 tok/s**） |
+| 再起動直後（Direct RAM空）NVMe SSD Prefix復元ヒット（`R3` / `R4_long`） | 246 tok（SSD 100% 復元） | **84.6〜88.2 ms** | **31.9〜36.7 tok/s** |
+| Shared-prefix ヒット（`R5_long_shared_prefix`） | 241 tok（192 再利用） | **1,811.7 ms** | **17.136〜17.674 tok/s** |
+| 単発6条件 平均 / Warm・Exact 平均 | 単発 6 ケース | — | **22.000 / 27.355 tok/s**（SSD空）・**22.702 / 29.211 tok/s**（SSDウォーム） |
+| 2セッション交互マルチターン（計6ターン） | 追従 876 / 1,344 tok 再利用（12スロットSSDウォーム時 1,152〜1,248） | **16,375.0 ms**（SSDウォーム時 **3,663.6〜6,459.5 ms**） | **18.477〜18.680 tok/s** |
+| 761トークン長文Prefill（`LP2`）＆ 回復（`LP3` / `LP4`） | 761 tok -> 49 / 50 tok | **27,308.4 ms**（**27.87 tok/s**） | **17.581〜17.588 / 19.280〜19.513 tok/s** |
+| 17リクエスト HTTPスイート総実行時間 | 全 17 リクエスト | — | **104,950.2 ms**（SSD空、**`-3,771.8 ms / -3.47%`**）・**<= 86,964.0 ms**（SSDウォーム） |
 
 > **計測に関する注記：** Decode速度は `(generated_tokens - 1) * 1000 / decode_ms` で算出しており、Prefill・TTFT・リクエスト総時間とは分離して計測しています（キャッシュ条件の異なる数値は混同できません）。本プロファイルは量子化重み（`Q2_K`/`Q2_0` Expertおよび量子化常駐重み、活性化・KV・再帰状態は浮動小数点）およびキャッシュ認識6-Expertルーティングを使用しており、無変更の元BF16精度推論ではありません。数値はPS5実機1台での限定条件下の検証値であり、汎用的な応答品質や常時稼働サービスを保証するものではありません。
 
@@ -149,6 +149,6 @@ python -B -m unittest discover -s tests -p test_openai_api_server.py -v
 
 * **モデル**：`Qwen/Qwen3.8-Flash-Next`（`de4b8e4d43b917e7706784d8bb445c9af86a3540`）
 * **llama.cpp / GGML**：`0a1ef309cdbb9f2024f58a38fb4c42352c5db569`
-* **PS5 Vulkan ドライバ**：`akiba-tokyo-jp/PS5-Vulkan-Inference`（`d03eaf7e66a2595517e17b1b7bbc02823625d8b0`、`cumulative-compute-gl2-cache`、`RADV_PS5_PROFILE_CACHE_ID` によるBlake3プロファイル分離型永続シェーダキャッシュ対応）— 詳細は [`dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json) と [driver integration](docs/driver-integration.md) を参照
+* **PS5 Vulkan ドライバ**：`akiba-tokyo-jp/PS5-Vulkan-Inference`（`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`、`cumulative-compute-gl2-cache-fastwait`、`RADV_PS5_PROFILE_CACHE_ID` によるBlake3プロファイル分離型永続シェーダキャッシュ対応）— 詳細は [`dependencies.lock.json`](native/qwen_flash_next/dependencies.lock.json) と [driver integration](docs/driver-integration.md) を参照
 * **主要ディレクトリ**：[`native/app/`](native/app/)（OpenAIサーバー・エンジン・Wave64シェーダ・階層キャッシュ・ゼロコピーI/O）、[`native/qwen_flash_next/`](native/qwen_flash_next/)・[`patches/llama/`](patches/llama/)（起動/整合性契約・エンジンパッチ）、[`tools/`](tools/)・[`tests/`](tests/)（ビルダー・単体テスト）、[`config/`](config/)・[`web/`](web/)・[`docs/`](docs/README.md)（設定・読み取り専用モニタ・技術文書、[ブランチ運用方針](docs/repository-maintenance.md)）
 * **ライセンス**：本プロジェクト作成コードは [MIT License](LICENSE)、モデル重みはQwenライセンス規約、サードパーティ製コンポーネントは各ライセンスに従います（[dependencies and licenses](docs/dependencies-and-licenses.md)）。SonyおよびQwenとは無関係の非公式コミュニティ研究プロジェクトです（[CONTRIBUTING.md](CONTRIBUTING.md)）。

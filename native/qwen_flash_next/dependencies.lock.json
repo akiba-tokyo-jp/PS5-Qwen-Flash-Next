@@ -16,16 +16,16 @@
   },
   "ps5_vulkan_inference": {
     "repository": "akiba-tokyo-jp/PS5-Vulkan-Inference",
-    "revision": "d03eaf7e66a2595517e17b1b7bbc02823625d8b0",
-    "profile": "cumulative-compute-gl2-cache",
-    "archive_sha256": "2ff760e96d7c90b1d420887d5b8c4fb99e1bb3036beb8c12ab0b49f90cb5e4d8",
+    "revision": "9c4bcc0e56b4473007485488831e12e3cc5ac7d3",
+    "profile": "cumulative-compute-gl2-cache-fastwait",
+    "archive_sha256": "d60e61b0912be4415c6a25741c2180103caf1bc5c1568f0f5e4be64c708373d3",
     "capture_isa": false,
     "persistent_caches_enabled": false,
     "profile_scoped_cache_isolation_supported": true,
-    "profile_cache_id": "cumulative-compute-gl2-cache-ace6badbb04ad1aa67730b11",
+    "profile_cache_id": "cumulative-compute-gl2-cache-fastwait-d60e61b0912be4415c6a2574",
     "mesa_revision": "1ba9874f478657ccf6da72ce55f0260164cc0bd0",
     "base_archive_sha256": "149ad31788c0c8bc78de971f0f95b931832f3db94eafda38b28bdf2aff1218fa",
-    "profile_manifest_sha256": "fb197c68b52c255397e815152c53a4d25ac21e807a07924e93c90397e252bff0",
+    "profile_manifest_sha256": "a2393f2f6388f0ce1a933c95da257868b146cdebf96f53f1e20404d58c02875a",
     "changed_members": [
       [
         "disk_cache.c.o",
@@ -70,6 +70,10 @@
         "sha256": "f84ff92440cc7a5f07db5756db4721704a0677c861a9e86c998a86e4587efba4"
       },
       {
+        "name": "0001-ps5-pace-fence-wait-spin-and-micro-sleep.patch",
+        "sha256": "5c8acb019bf1cf7ab0ac247b552f5909874388f3eeedbffa0a1d131721246309"
+      },
+      {
         "name": "0001-ps5-combine-half-select-late-licm.patch",
         "sha256": "2362db7feec372d5f79a7b71b1075150871dc4ec43e9b8a458da22cf63facabe"
       },
@@ -89,7 +93,7 @@
     "source_files": [
       {
         "path": "driver/mesa/build_profile.py",
-        "sha256": "28788310f8d443817577fd97834c1694d1531c3dd489386917ce18564f99e109"
+        "sha256": "5ff3b127fc5a48f6e67bbf3679a56e02ebb1d1a3a34a3320734d75d4ea0b4f1e"
       },
       {
         "path": "driver/mesa/build_members.py",
@@ -118,6 +122,10 @@
       {
         "path": "driver/mesa/patches/0001-ps5-skip-idle-marker-poll.patch",
         "sha256": "f84ff92440cc7a5f07db5756db4721704a0677c861a9e86c998a86e4587efba4"
+      },
+      {
+        "path": "driver/mesa/patches/0001-ps5-pace-fence-wait-spin-and-micro-sleep.patch",
+        "sha256": "5c8acb019bf1cf7ab0ac247b552f5909874388f3eeedbffa0a1d131721246309"
       },
       {
         "path": "driver/mesa/patches/0001-ps5-combine-half-select-late-licm.patch",

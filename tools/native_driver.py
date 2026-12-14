@@ -21,6 +21,7 @@ ALLOWED_DRIVER_PROFILES = {
     "cumulative-gl2-mid-split",
     "cumulative-compute-gl2",
     "cumulative-compute-gl2-cache",
+    "cumulative-compute-gl2-cache-fastwait",
 }
 NATIVE_PLATFORM = ("radv_ps5_platform_native.o", 0)
 GENERIC_PLATFORM = ("winsys_ps5_radv_ps5_platform.c.o", 0)

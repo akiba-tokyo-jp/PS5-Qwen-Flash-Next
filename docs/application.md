@@ -91,9 +91,10 @@ the documented quick start.
 
 The status snapshot can report identity, UTC source, request state, generated
 tokens, TTFT, decode rate and completed expert-cache counters, while the OpenAI
-server's `/api/status` additionally exposes `runtime.arm`, 6-slot Direct +
-12-slot NVMe SSD `prefix_cache` hit/capture/Direct-memory/SSD metrics, startup
-`moe_prewarm` telemetry, and cumulative `expert_cache` hits/misses/bytes.
+server's `/api/status` additionally exposes `runtime.arm`, self-sizing Direct +
+12-slot NVMe SSD `prefix_cache` hit/capture/Direct-memory/SSD metrics, 3,968-slot
+startup `moe_prewarm` telemetry, `vk_desc_cache` persistent descriptor-set
+counters, and cumulative `expert_cache` hits/misses/bytes.
 Unknown hardware values remain unavailable. Native CPU-use clock units and GPU
 utilization are not qualified counters; the interface must not invent them.
 

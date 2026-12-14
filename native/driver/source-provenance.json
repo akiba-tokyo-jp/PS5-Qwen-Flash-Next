@@ -16,7 +16,8 @@
   "changes": [
     "Own exclusive Qwen journal path; no fallback to another application",
     "Bounded 64 MiB journal; retain evidence instead of rotation",
-    "Omit unrelated optional MOSS GPU timestamp diagnostics"
+    "Omit unrelated optional MOSS GPU timestamp diagnostics",
+    "Add 1.0 ms unlocked atomic spin-poll in kick_impl32.c before condition-variable sleep"
   ],
   "console_execution": false,
   "qualification": "host implementation only"
