@@ -81,16 +81,18 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
     def test_transform_candidate_entry_applies_all_production_safeguards(self) -> None:
         real_tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
         out_default = builder.transform_candidate_entry(SYNTHETIC_CANDIDATE, real_tail)
-        self.assertIn('#define QWEN_API_ARM_NAME "f1_f2_f4_wave64_fusion_ub128_async_uma64m"', out_default)
+        self.assertIn('#define QWEN_API_ARM_NAME "qw1_qw3_ub256_wave64_gdn_conv_l2"', out_default)
         self.assertIn("std::uint32_t target_moe_slots = 3968u;", out_default)
         self.assertIn("ctx_params.moe_cache_size = expanded_cache_bytes;", out_default)
         self.assertIn("qwen_vk_prewarm_persistent_descriptors()", out_default)
         self.assertIn("qwen_api_opt::enable_single_submit_decode_tail();", out_default)
         self.assertIn('"vk_desc_cache"', out_default)
         self.assertIn('"gdn_wave64_fusion"', out_default)
+        self.assertIn('"gdn_conv_silu_l2_dec1_dispatches"', out_default)
+        self.assertIn('"gdn_conv_silu_l2_batch_dispatches"', out_default)
         self.assertIn('"decode_async_overlap"', out_default)
         self.assertIn("qwen_api_opt::DecodeAsyncGuard decode_async_guard;", out_default)
-        self.assertIn("std::uint32_t configured_prefill_tokens = 128u;", out_default)
+        self.assertIn("std::uint32_t configured_prefill_tokens = 256u;", out_default)
         self.assertIn("ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, 256u);", out_default)
         self.assertIn("ctx_params.n_ubatch = configured_prefill_tokens;", out_default)
         self.assertIn(
@@ -498,7 +500,7 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "void llama_synchronize(llama_context *) {}",
                     "uint32_t llama_n_ctx(const llama_context *) { return 2048; }",
                     "int main() {",
-                    "    static_assert(qwen_app::PrefixCacheHelper::kMaxSlots == 6);",
+                    "    static_assert(qwen_app::PrefixCacheHelper::kMaxSlots == 4);",
                     "    if (qwen_app::PrefixCacheHelper::is_kpool_aligned(0)) return 1;",
                     "    if (qwen_app::PrefixCacheHelper::is_kpool_aligned(33)) return 2;",
                     "    if (!qwen_app::PrefixCacheHelper::is_kpool_aligned(32)) return 3;",
@@ -509,7 +511,14 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "    qwen_api_opt::DirectBuffer large_buf;",
                     "    if (!large_buf.ensure(65u << 20)) return 7;",
                     "    if (large_buf.capacity() != (176u << 20)) return 8;",
+                    "    qwen_api_opt::DirectBuffer capped_buf;",
+                    "    capped_buf.set_large_sizing(124u << 20);",
+                    "    if (capped_buf.ensure(125u << 20)) return 14;",
                     "    qwen_app::PrefixCacheHelper cache;",
+                    "    if (cache.slots_[0].state_buf.large_floor() != (166u << 20)) return 15;",
+                    "    if (cache.slots_[1].state_buf.large_floor() != (140u << 20)) return 16;",
+                    "    if (cache.slots_[2].state_buf.large_floor() != (132u << 20)) return 17;",
+                    "    if (cache.slots_[3].state_buf.large_floor() != (124u << 20)) return 18;",
                     "    cache.slots_[0].valid = true; cache.slots_[0].kind = 1; cache.slots_[0].last_used = 10; cache.slots_[0].tokens = {1, 2, 3, 4};",
                     "    cache.slots_[1].valid = true; cache.slots_[1].kind = 1; cache.slots_[1].last_used = 25; cache.slots_[1].tokens = {1, 2, 3, 4, 5, 6, 7, 8};",
                     "    cache.slots_[2].valid = true; cache.slots_[2].kind = 3; cache.slots_[2].last_used = 30; cache.slots_[2].tokens.resize(40, 7);",
@@ -519,6 +528,23 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                     "    if (cache.latest_slot_tokens_of_kind(3) != 40) return 11;",
                     "    cache.slots_[2].invalidate();",
                     "    if (cache.slots_[2].valid || cache.slots_[2].kind != 0 || cache.slots_[2].canonical_32) return 12;",
+                    "    // Verify inline logits and canonical-preserving donor-to-smaller-victim relocation.",
+                    "    cache.clear();",
+                    "    auto & donor = cache.slots_[0];",
+                    "    auto & victim = cache.slots_[3];",
+                    "    if (!donor.state_buf.ensure(4096u, 0)) return 19;",
+                    "    donor.valid = true; donor.kind = 2; donor.canonical_32 = true; donor.ssd_persisted = true;",
+                    "    donor.last_used = 77; donor.min_pos = 0; donor.max_pos = 31; donor.tokens = {11, 22, 33, 44};",
+                    "    donor.state_size = 1000u; donor.logits_offset = 1024u; donor.logits_count = 4u; donor.has_logits = true;",
+                    "    std::memset(donor.state_buf.data(), 0x5a, donor.state_size);",
+                    "    auto * dlg = reinterpret_cast<float *>(donor.logits_data());",
+                    "    dlg[0] = 1.5f; dlg[1] = -2.0f; dlg[2] = 3.25f; dlg[3] = 4.75f;",
+                    "    if (!donor.has_inline_logits() || donor.total_used_bytes() != 1040u) return 20;",
+                    "    if (!qwen_app::PrefixCacheHelper::relocate_slot_contents(donor, victim)) return 21;",
+                    "    if (donor.valid || !victim.valid || !victim.canonical_32 || !victim.ssd_persisted || victim.last_used != 77) return 22;",
+                    "    if (!victim.has_inline_logits() || victim.total_used_bytes() != 1040u || victim.tokens.size() != 4) return 23;",
+                    "    const auto * vlg = reinterpret_cast<const float *>(victim.logits_data());",
+                    "    if (vlg[0] != 1.5f || vlg[3] != 4.75f || victim.state_buf.data()[999] != 0x5a) return 24;",
                     "    cache.clear();",
                     "    if (cache.valid_slot_count() != 0 || cache.active_full_idx_ != -1 || cache.active_turn_idx_ != -1) return 13;",
                     "    return 0;",
@@ -1235,6 +1261,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             "ps5_gdn_gates.comp",
             "ps5_gdn_inplace.comp",
             "ps5_rms_norm_gated128.comp",
+            "ps5_gdn_conv_silu_l2.comp",
+            "ps5_gdn_conv_silu_l2_dec1.comp",
         ):
             self.assertTrue((ROOT / "native/app" / comp_name).is_file(), comp_name)
 
@@ -2411,6 +2439,51 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
             "    return ggml_mul(ctx0, normalized, gated);",
             "}",
             "void build_gdn() {",
+            "    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,",
+            "            conv_kernel_size - 1, conv_channels, il);",
+            "",
+            "    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);",
+            "    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);",
+            '    cb(state, "state_predelta", il);',
+            "",
+            "    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);",
+            '    cb(conv_output_proper, "conv_output_raw", il);',
+            "",
+            "    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);",
+            '    cb(conv_output_silu, "conv_output_silu", il);',
+            "",
+            "    ggml_tensor * conv_qkv_mix = conv_output_silu;",
+            "",
+            "    int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);",
+            "",
+            "    // Extract the convolved Q, K, V from conv_output",
+            "    ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,",
+            "            ggml_row_size(conv_qkv_mix->type, head_k_dim),",
+            "            nb1_qkv,",
+            "            nb1_qkv * n_seq_tokens,",
+            "            0);",
+            "",
+            "    ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,",
+            "            ggml_row_size(conv_qkv_mix->type, head_k_dim),",
+            "            nb1_qkv,",
+            "            nb1_qkv * n_seq_tokens,",
+            "            head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));",
+            "",
+            "    ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,",
+            "            ggml_row_size(conv_qkv_mix->type, head_v_dim),",
+            "            nb1_qkv,",
+            "            nb1_qkv * n_seq_tokens,",
+            "            ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));",
+            "",
+            '    cb(q_conv, "q_conv", il);',
+            '    cb(k_conv, "k_conv", il);',
+            '    cb(v_conv, "v_conv", il);',
+            "",
+            "",
+            "    const float eps_norm = hparams.f_norm_rms_eps;",
+            "",
+            "    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);",
+            "    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);",
             "    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);",
             '    cb(beta, "beta", il);',
             "",
@@ -2436,10 +2509,14 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
         self.assertIn("qwen_rng_128_%d", out_gdn)
         self.assertIn("qwen_gdn_gt_%d", out_gdn)
         self.assertIn("qwen_gdn_ip_%d", out_gdn)
+        self.assertIn("qwen_gdn_cs1_%d", out_gdn)
+        self.assertIn("qwen_gdn_csl_%d", out_gdn)
         self.assertIn("ggml_tensor * inp_out_ids = n_outputs > 0 ? build_inp_out_ids() : nullptr;", out_gdn)
         self.assertIn("if (n_outputs == 0) {", out_gdn)
         with self.assertRaises(ValueError):
             builder.transform_model_graph_wave64_gdn_fusion(synth_pt.replace("build_recurrent_attn", "missing_attn"))
+        with self.assertRaises(ValueError):
+            builder.transform_model_graph_wave64_gdn_fusion(synth_pt.replace("build_gdn_l2_norm", "missing_l2"))
         with self.assertRaises(ValueError):
             builder.transform_model_graph_skip_zero_output_head(synth_pt.replace("build_inp_out_ids()", "missing_ids()"))
 
@@ -2482,6 +2559,8 @@ class OpenAiApiServerBuilderTests(unittest.TestCase):
                 self.assertIn("qwen_ps5_gdn_gates_spv", hdr_txt)
                 self.assertIn("qwen_ps5_gdn_inplace_spv", hdr_txt)
                 self.assertIn("qwen_ps5_rms_norm_gated128_spv", hdr_txt)
+                self.assertIn("qwen_ps5_gdn_conv_silu_l2_spv", hdr_txt)
+                self.assertIn("qwen_ps5_gdn_conv_silu_l2_dec1_spv", hdr_txt)
 
         clangxx = find_host_clangxx()
         if not clangxx:

@@ -97,16 +97,44 @@ struct QwenRng128PushConstants {
     float    eps;
 };
 
+struct QwenGdnConvSiluL2PushConstants {
+    uint32_t nb01_f32;
+    uint32_t nb02_f32;
+    uint32_t nb11_f32;
+    uint32_t dst_nb1_f32;
+    uint32_t dst_nb2_f32;
+    uint32_t qk_heads;
+    uint32_t src0_off;
+    uint32_t src1_off;
+    uint32_t dst_off;
+    float    eps_div_128;
+    float    inv_sqrt_128;
+};
+
+struct QwenGdnConvSiluL2Dec1PushConstants {
+    uint32_t nb11_f32;
+    uint32_t qk_heads;
+    uint32_t sin_off;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t sout_off;
+    uint32_t dst_off;
+    float    eps_div_128;
+    float    inv_sqrt_128;
+};
+
 struct QwenGdnFusedPipelines {
     vk_device_struct * bound_dev = nullptr;
     vk_pipeline gdn_gt;
     vk_pipeline gdn_ip;
     vk_pipeline rng_128;
+    vk_pipeline gdn_csl;
+    vk_pipeline gdn_cs1;
 };
 
 static QwenGdnFusedPipelines g_qwen_gdn_pipes;
 static std::mutex g_qwen_gdn_pipe_mtx;
-static std::atomic<uint64_t> g_qwen_gdn_counts[3]{};
+static std::atomic<uint64_t> g_qwen_gdn_counts[5]{};
 
 static vk_pipeline qwen_create_raw_spv_pipeline(
     vk_device & device,
@@ -188,6 +216,12 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
     g_qwen_gdn_pipes.rng_128 = qwen_create_raw_spv_pipeline(
         dev, "qwen_ps5_rms_norm_gated128", qwen_ps5_rms_norm_gated128_spv, qwen_ps5_rms_norm_gated128_spv_bytes,
         4, sizeof(QwenRng128PushConstants), {128u, 1u, 1u}, true, sg);
+    g_qwen_gdn_pipes.gdn_csl = qwen_create_raw_spv_pipeline(
+        dev, "qwen_ps5_gdn_conv_silu_l2", qwen_ps5_gdn_conv_silu_l2_spv, qwen_ps5_gdn_conv_silu_l2_spv_bytes,
+        3, sizeof(QwenGdnConvSiluL2PushConstants), {128u, 1u, 1u}, true, sg);
+    g_qwen_gdn_pipes.gdn_cs1 = qwen_create_raw_spv_pipeline(
+        dev, "qwen_ps5_gdn_conv_silu_l2_dec1", qwen_ps5_gdn_conv_silu_l2_dec1_spv, qwen_ps5_gdn_conv_silu_l2_dec1_spv_bytes,
+        5, sizeof(QwenGdnConvSiluL2Dec1PushConstants), {128u, 1u, 1u}, true, sg);
     g_qwen_gdn_pipes.bound_dev = dev.get();
 }
 
@@ -196,6 +230,12 @@ static inline uint32_t qwen_f32_off(const ggml_backend_vk_context * ctx, const g
 }
 
 } // namespace
+
+extern "C" __attribute__((visibility("default"))) void qwen_gdn_conv_l2_stats(uint64_t * out2) noexcept {
+    if (!out2) return;
+    out2[0] = g_qwen_gdn_counts[3].load(std::memory_order_relaxed);
+    out2[1] = g_qwen_gdn_counts[4].load(std::memory_order_relaxed);
+}
 
 extern "C" __attribute__((visibility("default"))) void qwen_gdn_fused_stats(uint64_t * out3) noexcept {
     if (!out3) return;
@@ -209,6 +249,83 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
 {
     if (!dst || dst->name[0] != 'q') {
         __real__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorPS6_(ctx, subctx, src0, dst);
+        return;
+    }
+
+    if (std::strncmp(dst->name, "qwen_gdn_cs1_", 13) == 0) {
+        qwen_ensure_gdn_pipelines(ctx);
+        auto & pipe = g_qwen_gdn_pipes.gdn_cs1;
+        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, pipe, 1);
+
+        const ggml_tensor * t_sin  = dst->src[0];
+        const ggml_tensor * t_x    = dst->src[1];
+        const ggml_tensor * t_w    = dst->src[2];
+        const ggml_tensor * t_sout = dst->src[3];
+
+        const uint32_t qk_heads = static_cast<uint32_t>(dst->op_params[0]);
+        float eps = 1e-6f;
+        std::memcpy(&eps, &dst->op_params[1], sizeof(float));
+        const uint32_t conv_channels = static_cast<uint32_t>(dst->ne[0]);
+
+        QwenGdnConvSiluL2Dec1PushConstants pc{
+            static_cast<uint32_t>(t_w->nb[1] / sizeof(float)),
+            qk_heads,
+            qwen_f32_off(ctx, t_sin),
+            qwen_f32_off(ctx, t_x),
+            qwen_f32_off(ctx, t_w),
+            qwen_f32_off(ctx, t_sout),
+            qwen_f32_off(ctx, dst),
+            eps / 128.0f,
+            1.0f / std::sqrt(128.0f),
+        };
+
+        const vk_subbuffer b_sin  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_sin,  true);
+        const vk_subbuffer b_x    = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_x,    true);
+        const vk_subbuffer b_w    = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_w,    true);
+        const vk_subbuffer b_sout = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_sout, true);
+        const vk_subbuffer b_d    = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,    true);
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_sin, b_x, b_w, b_sout, b_d }, pc, { conv_channels, 1u, 1u });
+        ctx->unsynced_nodes_written.push_back(t_sout);
+        g_qwen_gdn_counts[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    if (std::strncmp(dst->name, "qwen_gdn_csl_", 13) == 0) {
+        qwen_ensure_gdn_pipelines(ctx);
+        auto & pipe = g_qwen_gdn_pipes.gdn_csl;
+        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, pipe, 1);
+
+        const ggml_tensor * t_in = dst->src[0];
+        const ggml_tensor * t_w  = dst->src[1];
+
+        const uint32_t qk_heads = static_cast<uint32_t>(dst->op_params[0]);
+        float eps = 1e-6f;
+        std::memcpy(&eps, &dst->op_params[1], sizeof(float));
+        const uint32_t conv_channels = static_cast<uint32_t>(dst->ne[0]);
+        const uint32_t n_seq_tokens  = static_cast<uint32_t>(dst->ne[1]);
+        const uint32_t n_seqs        = static_cast<uint32_t>(dst->ne[2]);
+
+        QwenGdnConvSiluL2PushConstants pc{
+            static_cast<uint32_t>(t_in->nb[1] / sizeof(float)),
+            static_cast<uint32_t>(t_in->nb[2] / sizeof(float)),
+            static_cast<uint32_t>(t_w->nb[1] / sizeof(float)),
+            static_cast<uint32_t>(dst->nb[1] / sizeof(float)),
+            static_cast<uint32_t>(dst->nb[2] / sizeof(float)),
+            qk_heads,
+            qwen_f32_off(ctx, t_in),
+            qwen_f32_off(ctx, t_w),
+            qwen_f32_off(ctx, dst),
+            eps / 128.0f,
+            1.0f / std::sqrt(128.0f),
+        };
+
+        const vk_subbuffer b_in = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_in, true);
+        const vk_subbuffer b_w  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_w,  true);
+        const vk_subbuffer b_d  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,  true);
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_in, b_w, b_d }, pc, { conv_channels, n_seq_tokens, n_seqs });
+        g_qwen_gdn_counts[4].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 

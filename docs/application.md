@@ -34,11 +34,13 @@ at a synchronous boundary, not by releasing uncertain in-flight GPU resources.
 `native/app/qwen_api_tail.inc` provide the standalone headless OpenAI-compatible
 server built by `tools/build_openai_api_server.py` (no controller or chat UI
 required). All inference executes on one dedicated worker thread so
-thread-affine resident expert caching stays valid across turns, while a 6-slot
-`ModelCheckpoint` cache in PS5 Direct memory (1 GiB reserve floor, 16 MiB
-large-snapshot granularity, canonical 32-token boundary and `kpool`-aligned
+thread-affine resident expert caching stays valid across turns, while a 4-tier
+(`{166, 140, 132, 124} MiB = 562.0 MiB`) `ModelCheckpoint` cache in PS5 Direct
+memory (1 GiB reserve floor, inline `state_buf` logits, canonical-preserving
+donor relocation, canonical 32-token boundary and `kpool`-aligned
 turn-end capture) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD
-persistent/tiered prefix store (`100 ms` `on_server_idle` background persistence)
+persistent/tiered prefix store (`canon_chunk = 256`, `100 ms` `on_server_idle`
+background persistence)
 reuses exact, shared-prefix and multi-turn sequence state even across process
 restarts. At startup (when `moe-residency.bin` `"QWMOER01"` exists and
 `expert_cache_prewarm_enabled` is active), the server pre-warms hot SLRU MoE
@@ -121,11 +123,12 @@ inference. It supplies no measured PS5 hardware utilization.
 
 `tools/build_openai_api_server.py` builds and signs the standalone headless
 OpenAI-compatible PS5 SELF (`eboot.bin`, default arm
-`g1_g4_inplace_rs_and_zero_copy_views`) from retained native provenance receipts
+`qw1_qw3_ub256_wave64_gdn_conv_l2`) from retained native provenance receipts
 without contacting a console (`PS5_operations: 0`). It compiles the server entry
-(`n_rs_seq = 0`, 12-slot `"QWPXSSD1"` NVMe SSD prefix store with `100 ms` idle
-persistence, `"QWMOER01"` hot-expert startup pre-warm, 18-shader PS5 compute
-telemetry), recompiles
+(`n_batch = 256, n_ubatch = 256`, `n_rs_seq = 0`, 4-tier `562 MiB` Direct-RAM +
+12-slot `"QWPXSSD1"` NVMe SSD prefix store with `100 ms` idle persistence,
+`"QWMOER01"` hot-expert startup pre-warm, 30-pipeline PS5 Wave64 compute/GDN
+fusion telemetry), recompiles
 `native/app/completed_expert_routes.cpp` (lock-free inactive bypass), the MoE
 cache fast-path (`SchedulerSlotMaps::try_skip_unchanged` +
 `prime_from_sources()`, 69-FD zero-copy `preadv` GPU Direct bank scatter DMA with
