@@ -2,7 +2,7 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`f1_f2_f4_wave64_fusion_ub128_async_uma64m`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`qw1_qw3_ub256_wave64_gdn_conv_l2`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
@@ -16,7 +16,8 @@ maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
 `c2_c6_wave64_router_qsa_pairs_primary_preadv` +
 `g1_g4_inplace_rs_and_zero_copy_views` +
 `a2_a3_persistent_desc_spinkick_moe3968` +
-`f1_f2_f4_wave64_fusion_ub128_async_uma64m`). Results come from bounded native validation and
+`f1_f2_f4_wave64_fusion_ub128_async_uma64m` +
+`qw1_qw3_ub256_wave64_gdn_conv_l2`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -218,8 +219,16 @@ and PLE fusion) extensions:
 | `f4_two_gear_uma64m_zero_split` (`mode=2`, cold SSD prefix, on `F1+F2`) | **17 / 17** | 22.671 / 28.281 tok/s | 14,485.0 ms / 18.476 tok/s | 34.70 tok/s / 37,377.0 MB | 18.072 / 19.462 tok/s | 94,952.5 ms | Adopted in F1+F2+F4 (`94,666.7 ms` mode-2 screen) |
 | `f5_subbundle_qd_spinkick_io` (cold SSD prefix, on `F1+F2+F4`) | 17 / 17 | 22.395 / 28.052 tok/s | 14,500.4 ms / 18.166 tok/s | 34.77 tok/s / 37,374.0 MB | 17.705 / 19.177 tok/s | 95,865.9 ms | Rejected (single-FD vnode lock & 7-core spin contention) |
 | `f6_selfspec_w2_ngram` (width-2 self-speculative screen, on `F1+F2+F4`) | 2 / 8 (smoke) | — (`44.16–45.26` 0-miss) | — | — | — | — | Rejected (`N=2` 1–2 ULP drift & `+126.9 ms` `LP1_warm_1`) |
-| `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (repo build, cold SSD prefix) | **17 / 17** | **22.537–22.616 / 28.146–28.322 tok/s** | **14,454.0–14,460.3 ms / 18.490–18.568 tok/s** | **34.74–34.79 tok/s** / 37,366.3 MB | **17.826–17.946 / 19.334–19.485 tok/s** | **95,061.6–95,101.9 ms** | **Adopted (Cold-SSD-prefix `-9,848.3 to -9,888.7 ms`)** |
-| `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (repo build, steady-state warm SSD) | **17 / 17** | **22.617 / 28.335 tok/s** | **6,121.1 ms / 18.472 tok/s** | **34.50 tok/s** / 37,736.5 MB | **18.040 / 19.417 tok/s** | **81,911.1 ms** | **Adopted (`main` default, `-5,052.9 ms` warm SSD)** |
+| `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (repo build, cold SSD prefix) | **17 / 17** | **22.537–22.616 / 28.146–28.322 tok/s** | **14,454.0–14,460.3 ms / 18.490–18.568 tok/s** | **34.74–34.79 tok/s** / 37,366.3 MB | **17.826–17.946 / 19.334–19.485 tok/s** | **95,061.6–95,101.9 ms** | Adopted (Cold-SSD-prefix `-9,848.3 to -9,888.7 ms`) |
+| `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (repo build, steady-state warm SSD) | **17 / 17** | **22.617 / 28.335 tok/s** | **6,121.1 ms / 18.472 tok/s** | **34.50 tok/s** / 37,736.5 MB | **18.040 / 19.417 tok/s** | **81,911.1 ms** | Extended in QW1+QW3 |
+| `drv1_me_acquire_compute_barriers` (ME `PKT3_ACQUIRE_MEM` barrier, cold SSD) | 17 / 17 | 22.589 / 28.198 tok/s | 14,507.6 ms / 18.426 tok/s | 34.67 tok/s / 37,374.0 MB | 17.901 / 19.440 tok/s | 95,242.9 ms | Rejected (neutral, `+140.9 ms / +0.15%`) |
+| `drv2_compute_cmdbuf_state_reduction` (compute cmdbuf state elision, cold SSD) | 17 / 17 | 22.610 / 28.257 tok/s | 14,468.2 ms / 18.498 tok/s | 34.72 tok/s / 37,370.9 MB | 17.953 / 19.479 tok/s | 95,085.9 ms | Rejected (neutral, `-16.1 ms / -0.02%`) |
+| `qw1_macro_prefill_ub256` (`n_ubatch=256` + 4-tier `562 MiB` Direct pool, cold SSD) | **17 / 17** | 22.671 / 28.288 tok/s | 14,917.2 ms / 18.458 tok/s | **40.06 tok/s** / **29,059.6 MB** | 18.081 / 19.510 tok/s | 94,062.4 ms | Extended with donor relocation in QW1+QW3 |
+| `qw2_adaptive_multilayer_warm_decode` (`PKT3_COND_EXEC` warm-gated multi-layer) | 17 / 17 (single-submit) | — | — | — | — | `wait_for_fences_failed` / slower | Rejected (multi-submit fence skip / async overlap loss) |
+| `qw3_zero_ulp_gdn_conv_silu_dual_l2` (0-ULP Wave64 GDN conv+SiLU+dual-L2, cold SSD) | **17 / 17** | 22.845 / 28.604 tok/s | 14,435.5 ms / 18.618 tok/s | 34.77 tok/s / 37,370.9 MB | 18.149 / 19.654 tok/s | 94,692.6 ms | Adopted in QW1+QW3 (**41.367 / 38.864 tok/s** 0-miss) |
+| `qw4_per_worker_fds_lba_sorted_preadv` (8x69 per-lane FDs + spin-wake, cold SSD) | 17 / 17 | 22.625 / 28.297 tok/s | 14,476.0 ms / 18.477 tok/s | 34.73 tok/s / 37,370.9 MB | 17.916 / 19.486 tok/s | 95,107.7 ms | Rejected (neutral, `+5.7 ms / +0.01%`) |
+| `qw1_qw3_ub256_wave64_gdn_conv_l2` (repo build, cold SSD prefix) | **17 / 17** | **22.860 / 28.612 tok/s** | **13,620.8 ms / 18.610 tok/s** | **39.80 tok/s** / **29,059.6 MB** | **18.228 / 19.645 tok/s** | **90,121.0 ms** | **Adopted (Cold-SSD-prefix `-4,980.9 ms / -5.24%` vs F1+F2+F4)** |
+| `qw1_qw3_ub256_wave64_gdn_conv_l2` (repo build, steady-state 12-slot warm SSD) | **17 / 17** | **23.581 / 30.428 tok/s** | **4,917.9 ms / 19.336 tok/s** | **102.7 ms exact SSD** (`214.8x`) | **18.135 / 19.951 tok/s** | **53,602.9 ms** | **Adopted (`main` default, `-28,308.2 ms / -34.56%` warm SSD)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -770,6 +779,84 @@ rollbacks) because `ggml_vk_mul_mat_vec_id` iterates `expert_i1 = 0..1` without
 sharing MoE weight bandwidth across the 2 tokens (`0%` GDDR6 MoE bandwidth reuse
 whenever the two tokens route to distinct top-6/512 experts) while adding `+240`
 dispatches/pass and `+129.1 MiB` `n_rs_seq = 1` Direct VRAM.
+
+Building on `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (`95,101.9 ms` cold SSD /
+`81,911.1 ms` warm SSD), six lossless (`0-ULP`, `17 / 17` exact greedy parity)
+driver and server proposals were evaluated sequentially on PS5 hardware, and the
+two clear winners were combined into **`qw1_qw3_ub256_wave64_gdn_conv_l2`**
+(default in `tools/build_openai_api_server.py`, **17 / 17**, **90,121.0 ms**
+cold-SSD-prefix [**`-4,980.9 ms / -5.24%`** vs `f1_f2_f4` and **`-14,829.2 ms /
+-14.13%`** vs `a2_a3`] and **53,602.9 ms** steady-state 12-slot warm-SSD-prefix
+[**`-28,308.2 ms / -34.56%`** vs `f1_f2_f4` `81,911.1 ms`!]): (1)
+**`qw1_macro_prefill_ub256`** (`native/app/qwen_api_optim.h`,
+`native/app/qwen_api_tail.inc`, `tools/build_openai_api_server.py`) widens
+layer-major prefill sub-batching from `n_ubatch = 128 -> 256` (`n_batch = 256,
+n_ubatch = 256`, `canon_chunk = 256` in `"QWPXSSD1"`) while preserving canonical
+32-token in-place `mul_mat` / `mul_mat_id` / `flash_attn` slicing (`0-ULP`) and
+replaces uniform `176 + 2 MiB` Direct-RAM checkpoint allocations (`712.0 MiB`
+across 4 slots) with a fixed zero-fragmentation 4-tier `{166, 140, 132, 124} MiB
+= 562.0 MiB` Direct-RAM pool (`-150.0 MiB`, storing 0.95 MiB vocabulary logits
+inline inside `state_buf` at 64-byte alignment, selecting the smallest fitting
+tier via `select_slot_for_bytes`, and relocating resident smaller snapshots out
+of larger donor tiers via `relocate_slot_contents` while preserving
+`canonical_32` and `ssd_persisted`). Doubling `n_ubatch` cuts 761-token `LP2`
+NVMe SSD expert uploads by **`-22.2%`** (`37,370.9 -> 29,059.6 MB`) via 256-token
+batch expert deduplication, accelerating cold-SSD `LP2` prefill from
+**21,903.9 ms (34.74 tok/s) -> 18,998.8–19,118.4 ms (39.80–40.06 tok/s,
+`+14.6% to +15.3%`)**, 246-token `R3_long_retained` prefill from **8,339.2 ->
+7,340.3 ms (`-998.9 ms / -12.0%`)**, and Cohort B cold-SSD follow-up prefill from
+**14,460.3 -> 13,620.8 ms (`-839.5 ms`, `876 / 1,344` reused including `MT5 = 224`
+and `MT6 = 128`)**, while in steady-state warm-SSD serving the pre-allocated
+`166 MiB` jumbo tier eliminates the `176 + 2 MiB` Direct-reserve rejection that
+previously blocked `R3_long` and 761-token `LP2` SSD exact promotion, cutting
+warm-SSD `LP2` prefill from **22,055.3 ms -> 102.7 ms (`214.8x` faster)**,
+`R3_long` prefill to **84.7 ms**, and Cohort B warm-SSD follow-up prefill from
+**6,121.1 -> 4,917.9 ms (`-1,203.2 ms / -19.7%`, `1,196 / 1,344` reused)** while
+retaining `1,026.125 MiB >= 1,024.0 MiB` free Direct memory and `419.0 MiB >=
+264.0 MiB` free Flexible memory; and (2) **`qw3_zero_ulp_gdn_conv_silu_dual_l2`**
+(`native/app/ps5_gdn_conv_silu_l2_dec1.comp`,
+`native/app/ps5_gdn_conv_silu_l2.comp`, `native/app/qwen_vk_fused_hooks.inc`,
+**17 / 17**, single-arm **94,692.6 ms** / **`-409.3 ms`**) adds two 0-ULP Wave64
+128-thread Gated DeltaNet fused shaders across all 36 GDN layers (30 total
+PS5 Wave64 SPIR-V pipelines, `135 / 135` warm RADV shader cache hits, `0`
+misses): `ps5_gdn_conv_silu_l2_dec1.comp` fuses 1-token in-place
+`conv_states_all` shift + 4-tap explicit `fma()` `ssm_conv` + `precise` `SiLU` +
+2-barrier Wave64 `subgroupShuffleXor` dual `(Q, K)` L2-norm (`1.0f / sqrt(...)`,
+eliminating 3 `build_conv_state_at` dispatches, 5 shared-memory barriers, and 2
+intermediate buffers per GDN layer vs `qwen_conv_norm_spirv`), and
+`ps5_gdn_conv_silu_l2.comp` fuses multi-token `dot(vec4, vec4)` `ssm_conv` +
+`SiLU` + 2-barrier Wave64 `subgroupShuffleXor` dual `(Q, K)` L2-norm
+(`inversesqrt(...)`, collapsing 5 prefill dispatches per GDN layer into 1 and
+cutting `vk_max_batch_nodes` `171 -> 166`), lifting 0-miss warm exact-prefix
+decode to **41.148–41.367 tok/s (`R2`, `+0.57 to +0.79 tok/s / +1.94%`)** and
+**38.700–38.864 tok/s (`R4`, `+0.37 to +0.53 tok/s / +1.39%`)**, Cohort A mean
+decode to **22.860 tok/s** cold SSD (**23.581 tok/s** warm SSD), warm-exact mean
+to **28.612 tok/s** cold SSD (**30.428 tok/s** warm SSD), Cohort B mean decode to
+**18.610 tok/s** cold SSD (**19.336 tok/s** warm SSD), and `LP3` / `LP4` recovery
+decode to **18.228 / 19.645 tok/s** (**18.135 / 19.951 tok/s** warm SSD). Four
+remaining lossless proposals in the campaign were hardware-tested and excluded:
+**Driver ① (`drv1_me_acquire_compute_barriers`)** (`17 / 17`, `95,242.9 ms`,
+`+140.9 ms / +0.15%`, 0-miss `40.319 / 38.099 tok/s`, replacing `PFP`-engine
+`PKT3_ACQUIRE_MEM` before non-predicated `PKT3_DISPATCH_DIRECT` with `ME`-engine
+`ACQUIRE_MEM` proved neutral because `D3B2` already stripped CB/DB EOP waits and
+`GL2` invalidations from intra-cmdbuf compute barriers); **Driver ②
+(`drv2_compute_cmdbuf_state_reduction`)** (`17 / 17`, `95,085.9 ms`,
+`-16.1 ms / -0.02%`, 0-miss `40.174 / 38.016 tok/s`, eliding graphics dynamic
+state init on non-gfx compute cmdbufs, fast-returning repeated compute pipeline
+binds, tracking compute `SH` registers, and raising `RADV_PS5_CS_INITIAL_DW`
+`20 -> 64 KiDW` proved neutral because CPU command recording is already hidden
+under `DecodeAsyncGuard` GPU execution); **Qwen ②
+(`qw2_adaptive_multilayer_warm_decode`)** (multi-layer warm-gated speculative GPU
+`slot_map` chaining via `PKT3_COND_EXEC` skips `ggml-vulkan` completion sync
+packets across multi-submit async command buffers causing
+`wait_for_fences_failed`, while single-submit serialized `PKT3_COND_EXEC`
+[`17 / 17` parity] forfeits `DecodeAsyncGuard` CPU/GPU overlap and costs more
+than `< 4 us/layer` zero-submit UMA reads); and **Qwen ④
+(`qw4_per_worker_fds_lba_sorted_preadv`)** (`17 / 17`, `95,107.7 ms`,
+`+5.7 ms / +0.01%`, `fallback_bundles = 0`, opening `8 x 69` independent per-lane
+`O_DIRECT` descriptors with lock-free atomic spin-wake/spin-join and explicit
+`(part_idx, file_offset)` sorting proved neutral because `selected` is already
+monotonically ordered by `bidx`/LBA and physical NVMe DMA dominates).
 
 ## New results
 

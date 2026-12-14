@@ -128,11 +128,19 @@ class DirectBuffer {
 #else
     std::vector<std::uint8_t> host_storage_;
 #endif
+    std::size_t large_floor_ = (168u << 20);
+    std::size_t large_gran_ = (16u << 20);
 public:
     DirectBuffer() = default;
     ~DirectBuffer() { reset(); }
     DirectBuffer(const DirectBuffer &) = delete;
     DirectBuffer & operator=(const DirectBuffer &) = delete;
+
+    void set_large_sizing(std::size_t floor_bytes, std::size_t gran_bytes = (2u << 20)) noexcept {
+        large_floor_ = floor_bytes;
+        large_gran_ = gran_bytes;
+    }
+    std::size_t large_floor() const noexcept { return large_floor_; }
 
     void reset() noexcept {
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
@@ -152,12 +160,13 @@ public:
 
     bool ensure(std::size_t needed, std::size_t min_direct_reserve = (1024u << 20)) noexcept {
         if (needed == 0) return false;
-        const std::size_t target = (needed > (64u << 20)) ? std::max<std::size_t>(needed, 168u << 20) : needed;
-        const std::size_t gran = (needed > (64u << 20)) ? (16u << 20) : (2u << 20);
+        if (needed > (64u << 20) && needed > large_floor_) return false;
+        const std::size_t target = (needed > (64u << 20)) ? std::max<std::size_t>(needed, large_floor_) : needed;
+        const std::size_t gran = (needed > (64u << 20)) ? large_gran_ : (2u << 20);
         if (target > std::numeric_limits<std::size_t>::max() - gran) return false;
         const std::size_t aligned = ((target + gran - 1) / gran) * gran;
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
-        if (ptr_ && needed <= capacity_) return true;
+        if (ptr_) return needed <= capacity_;
         const std::int64_t pool = sceKernelGetDirectMemorySize();
         if (pool <= 0) return false;
         std::int64_t avail_start = -1;
@@ -232,7 +241,24 @@ struct PrefixSlot {
     DirectBuffer state_buf;
     std::size_t state_size = 0;
     DirectBuffer logits_buf;
+    std::size_t logits_offset = 0;
     std::size_t logits_count = 0;
+
+    bool has_inline_logits() const noexcept {
+        return has_logits && logits_count > 0 && state_size > 0 && logits_offset >= state_size &&
+               state_buf.data() != nullptr &&
+               (logits_offset + logits_count * sizeof(float) <= state_buf.capacity());
+    }
+    std::uint8_t * logits_data() noexcept {
+        return has_inline_logits() ? (state_buf.data() + logits_offset) : logits_buf.data();
+    }
+    const std::uint8_t * logits_data() const noexcept {
+        return has_inline_logits() ? (state_buf.data() + logits_offset) : logits_buf.data();
+    }
+    std::size_t total_used_bytes() const noexcept {
+        if (!valid || state_size == 0) return 0u;
+        return has_inline_logits() ? (logits_offset + logits_count * sizeof(float)) : state_size;
+    }
     llama_pos min_pos = -1;
     llama_pos max_pos = -1;
 
@@ -245,6 +271,7 @@ struct PrefixSlot {
         last_used = 0;
         tokens.clear();
         state_size = 0;
+        logits_offset = 0;
         logits_count = 0;
         min_pos = -1;
         max_pos = -1;
@@ -313,7 +340,7 @@ extern "C" int32_t __wrap_llama_process(llama_context * ctx, llama_process_type 
 namespace qwen_app {
 
 struct PrefixCacheHelper {
-    static constexpr std::size_t kMaxSlots = 6;
+    static constexpr std::size_t kMaxSlots = 4;
     static constexpr std::size_t kMinDirectReserveBytes = (1024u << 20);
     static constexpr std::size_t kMinSnapPrefixTokens = 32;
     static constexpr std::size_t kMinSnapAdvanceTokens = 16;
@@ -340,6 +367,37 @@ struct PrefixCacheHelper {
     };
 
     std::array<qwen_api_opt::PrefixSlot, kMaxSlots> slots_{};
+    PrefixCacheHelper() noexcept {
+        slots_[0].state_buf.set_large_sizing(166u << 20, 2u << 20);
+        slots_[1].state_buf.set_large_sizing(140u << 20, 2u << 20);
+        slots_[2].state_buf.set_large_sizing(132u << 20, 2u << 20);
+        slots_[3].state_buf.set_large_sizing(124u << 20, 2u << 20);
+    }
+    static bool relocate_slot_contents(qwen_api_opt::PrefixSlot & src, qwen_api_opt::PrefixSlot & dst) noexcept {
+        if (!src.valid || src.state_size == 0 || !src.state_buf.data()) return false;
+        const std::size_t bytes = src.total_used_bytes();
+        if (bytes == 0 || (bytes > (64u << 20) && bytes > dst.state_buf.large_floor())) return false;
+        if (!dst.state_buf.ensure(bytes, kMinDirectReserveBytes)) return false;
+        try {
+            dst.tokens = src.tokens;
+        } catch (...) {
+            return false;
+        }
+        std::memcpy(dst.state_buf.data(), src.state_buf.data(), bytes);
+        dst.state_size = src.state_size;
+        dst.logits_offset = src.logits_offset;
+        dst.logits_count = src.logits_count;
+        dst.has_logits = src.has_logits;
+        dst.canonical_32 = src.canonical_32;
+        dst.ssd_persisted = src.ssd_persisted;
+        dst.kind = src.kind;
+        dst.min_pos = src.min_pos;
+        dst.max_pos = src.max_pos;
+        dst.last_used = src.last_used;
+        dst.valid = true;
+        src.invalidate();
+        return true;
+    }
     std::uint64_t lru_tick_ = 0;
     qwen_api_opt::PrefixCacheStats stats{};
     std::vector<llama_token> tmp_prefix_tokens;
@@ -593,7 +651,7 @@ struct PrefixCacheHelper {
         }
 
         const std::size_t lg_bytes = slot.has_logits ? (slot.logits_count * sizeof(float)) : 0u;
-        const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_buf.data()) ? slot.logits_buf.data() : nullptr;
+        const std::uint8_t * lg_ptr = (lg_bytes > 0 && slot.logits_data()) ? slot.logits_data() : nullptr;
 
         SsdPrefixFileHeader hdr{};
         std::memcpy(hdr.magic, "QWPXSSD1", 8);
@@ -661,37 +719,35 @@ struct PrefixCacheHelper {
         SsdIndexEntry & e = ssd_index_[ssd_idx];
         const auto t0 = ProfileClock::now();
 
+        const std::size_t lg_bytes = e.has_logits ? (e.logits_count * sizeof(float)) : 0u;
+        const std::size_t lg_off = (e.state_size + 63u) & ~std::size_t(63u);
+        const std::size_t total_need = (lg_bytes > 0) ? (lg_off + lg_bytes) : e.state_size;
         int dst_idx = -1;
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
-            if (!slots_[i].valid && slots_[i].state_buf.capacity() >= e.state_size) {
-                dst_idx = static_cast<int>(i);
-                break;
-            }
-        }
-        if (dst_idx < 0) {
-            for (std::size_t i = 0; i < kMaxSlots; ++i) {
-                if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0) {
-                    dst_idx = static_cast<int>(i);
-                    break;
-                }
-            }
-        }
-        if (dst_idx >= 0) {
-            auto & cand = slots_[std::size_t(dst_idx)];
-            if (!cand.state_buf.ensure(e.state_size, kMinDirectReserveBytes)) {
-                dst_idx = -1;
-            }
-        }
-        if (dst_idx < 0) {
-            for (std::size_t i = 0; i < kMaxSlots; ++i) {
-                if (slots_[i].state_buf.capacity() < e.state_size) continue;
-                if (dst_idx < 0 || slots_[i].last_used < slots_[std::size_t(dst_idx)].last_used) {
+            if (!slots_[i].valid && slots_[i].state_buf.capacity() >= total_need) {
+                if (dst_idx < 0 || slots_[i].state_buf.capacity() < slots_[std::size_t(dst_idx)].state_buf.capacity()) {
                     dst_idx = static_cast<int>(i);
                 }
             }
         }
         if (dst_idx < 0) {
+            int best_unalloc = -1;
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
+                    (total_need <= (64u << 20) || slots_[i].state_buf.large_floor() >= total_need)) {
+                    if (best_unalloc < 0 ||
+                        slots_[i].state_buf.large_floor() < slots_[std::size_t(best_unalloc)].state_buf.large_floor()) {
+                        best_unalloc = static_cast<int>(i);
+                    }
+                }
+            }
+            if (best_unalloc >= 0 && slots_[std::size_t(best_unalloc)].state_buf.ensure(total_need, kMinDirectReserveBytes)) {
+                dst_idx = best_unalloc;
+            }
+        }
+        if (dst_idx < 0) {
+            for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                if (slots_[i].state_buf.capacity() < total_need) continue;
                 if (dst_idx < 0 || slots_[i].last_used < slots_[std::size_t(dst_idx)].last_used) {
                     dst_idx = static_cast<int>(i);
                 }
@@ -707,9 +763,7 @@ struct PrefixCacheHelper {
         if (dst_idx == active_turn_idx_) active_turn_idx_ = -1;
 
         slot.invalidate();
-        if (!slot.state_buf.ensure(e.state_size, kMinDirectReserveBytes)) return nullptr;
-        const std::size_t lg_bytes = e.has_logits ? (e.logits_count * sizeof(float)) : 0u;
-        if (lg_bytes > 0 && !slot.logits_buf.ensure(lg_bytes, kMinDirectReserveBytes)) return nullptr;
+        if (!slot.state_buf.ensure(total_need, kMinDirectReserveBytes)) return nullptr;
 
         const std::string p = ssd_slot_path(ssd_idx);
         const int fd = open_ro_portable(p.c_str());
@@ -726,7 +780,7 @@ struct PrefixCacheHelper {
             hdr.token_count == e.tokens.size() &&
             read_all_fd(fd, file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
             read_all_fd(fd, slot.state_buf.data(), e.state_size) &&
-            (lg_bytes == 0 || read_all_fd(fd, slot.logits_buf.data(), lg_bytes));
+            (lg_bytes == 0 || read_all_fd(fd, slot.state_buf.data() + lg_off, lg_bytes));
         close_portable(fd);
         if (!ok || file_toks != e.tokens) {
             slot.invalidate();
@@ -734,7 +788,7 @@ struct PrefixCacheHelper {
             update_ssd_indexed_count();
             return nullptr;
         }
-        const std::uint8_t * lg_ptr = (lg_bytes > 0) ? slot.logits_buf.data() : nullptr;
+        const std::uint8_t * lg_ptr = (lg_bytes > 0) ? (slot.state_buf.data() + lg_off) : nullptr;
         if (sample_state_checksum(slot.state_buf.data(), e.state_size, lg_ptr, lg_bytes) != e.state_checksum) {
             slot.invalidate();
             e = {};
@@ -744,6 +798,7 @@ struct PrefixCacheHelper {
 
         slot.tokens = e.tokens;
         slot.state_size = e.state_size;
+        slot.logits_offset = e.has_logits ? lg_off : 0u;
         slot.logits_count = e.has_logits ? e.logits_count : 0u;
         slot.has_logits = e.has_logits;
         slot.canonical_32 = e.canonical_32;
@@ -848,20 +903,28 @@ struct PrefixCacheHelper {
         slot.has_logits = false;
         slot.canonical_32 = false;
         slot.ssd_persisted = false;
+        slot.logits_offset = 0;
         slot.logits_count = 0;
-        if (!slot.state_buf.ensure(sz, kMinDirectReserveBytes)) {
+        int vocab_i = 0;
+        std::size_t lg_bytes = 0;
+        const std::size_t lg_off = (sz + 63u) & ~std::size_t(63u);
+        if (save_logits) {
+            vocab_i = llama_vocab_n_tokens(engine.vocabulary_);
+            if (vocab_i <= 0) {
+                slot.invalidate();
+                return false;
+            }
+            lg_bytes = std::size_t(vocab_i) * sizeof(float);
+        }
+        const std::size_t total_need = save_logits ? (lg_off + lg_bytes) : sz;
+        if ((total_need > (64u << 20) && total_need > slot.state_buf.large_floor()) ||
+            !slot.state_buf.ensure(total_need, kMinDirectReserveBytes)) {
             slot.invalidate();
             return false;
         }
         if (save_logits) {
-            const int vocab_i = llama_vocab_n_tokens(engine.vocabulary_);
             const float * lg = engine.effective_logits();
-            if (vocab_i <= 0 || !lg) {
-                slot.invalidate();
-                return false;
-            }
-            const std::size_t lg_bytes = std::size_t(vocab_i) * sizeof(float);
-            if (!slot.logits_buf.ensure(lg_bytes, kMinDirectReserveBytes)) {
+            if (!lg) {
                 slot.invalidate();
                 return false;
             }
@@ -871,7 +934,8 @@ struct PrefixCacheHelper {
                     return false;
                 }
             }
-            std::memcpy(slot.logits_buf.data(), lg, lg_bytes);
+            std::memcpy(slot.state_buf.data() + lg_off, lg, lg_bytes);
+            slot.logits_offset = lg_off;
             slot.logits_count = std::size_t(vocab_i);
             slot.has_logits = true;
         }
@@ -910,6 +974,10 @@ struct PrefixCacheHelper {
                     int avoid_idx = -1, int avoid_idx2 = -1, bool allow_evict_canonical = true) {
         if (!tok_ptr || pos_len == 0) return -1;
 
+        const std::size_t raw_sz = llama_state_seq_get_size_ext(engine.context_, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const std::size_t est_lg = save_logits ? (std::size_t(std::max(0, llama_vocab_n_tokens(engine.vocabulary_))) * sizeof(float)) : 0u;
+        const std::size_t need_cap = save_logits ? (((raw_sz + 63u) & ~std::size_t(63u)) + est_lg) : raw_sz;
+
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
             auto & s = slots_[i];
             if (s.valid && s.tokens.size() == pos_len &&
@@ -919,32 +987,117 @@ struct PrefixCacheHelper {
                     if (kind == 3) s.kind = 3;
                     return static_cast<int>(i);
                 }
-                return capture_into_slot(engine, s, tok_ptr, pos_len, save_logits, kind, canonical_32)
-                    ? static_cast<int>(i) : -1;
-            }
-        }
-
-        for (std::size_t i = 0; i < kMaxSlots; ++i) {
-            if (!slots_[i].valid && slots_[i].state_buf.capacity() > 0) {
-                if (capture_into_slot(engine, slots_[i], tok_ptr, pos_len, save_logits, kind, canonical_32)) {
-                    return static_cast<int>(i);
+                if (need_cap <= (64u << 20) || need_cap <= s.state_buf.large_floor()) {
+                    return capture_into_slot(engine, s, tok_ptr, pos_len, save_logits, kind, canonical_32)
+                        ? static_cast<int>(i) : -1;
                 }
             }
         }
 
+        // 1. Smallest fitting pre-allocated free slot
+        int best_free = -1;
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
-            if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0) {
-                if (capture_into_slot(engine, slots_[i], tok_ptr, pos_len, save_logits, kind, canonical_32)) {
-                    return static_cast<int>(i);
+            if (!slots_[i].valid && slots_[i].state_buf.capacity() >= need_cap && need_cap > 0) {
+                if (best_free < 0 || slots_[i].state_buf.capacity() < slots_[std::size_t(best_free)].state_buf.capacity()) {
+                    best_free = static_cast<int>(i);
                 }
-                break;
+            }
+        }
+        if (best_free >= 0) {
+            if (capture_into_slot(engine, slots_[std::size_t(best_free)], tok_ptr, pos_len, save_logits, kind, canonical_32)) {
+                return best_free;
+            }
+        }
+
+        // 2. Smallest fitting unallocated slot
+        int best_unalloc = -1;
+        for (std::size_t i = 0; i < kMaxSlots; ++i) {
+            if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
+                (need_cap <= (64u << 20) || slots_[i].state_buf.large_floor() >= need_cap)) {
+                if (best_unalloc < 0 ||
+                    slots_[i].state_buf.large_floor() < slots_[std::size_t(best_unalloc)].state_buf.large_floor()) {
+                    best_unalloc = static_cast<int>(i);
+                }
+            }
+        }
+        if (best_unalloc >= 0) {
+            if (capture_into_slot(engine, slots_[std::size_t(best_unalloc)], tok_ptr, pos_len, save_logits, kind, canonical_32)) {
+                return best_unalloc;
+            }
+        }
+
+        // 3. Check if any fitting slot holds a snapshot that should be relocated into a better (non-canonical/older) smaller victim
+        int best_sv = -1;
+        int best_donor = -1;
+        for (std::size_t d = 0; d < kMaxSlots; ++d) {
+            const int di = static_cast<int>(d);
+            if (di == avoid_idx || di == avoid_idx2) continue;
+            auto & donor = slots_[d];
+            if (!donor.valid || donor.state_buf.capacity() < need_cap) continue;
+            // If donor itself is already non-canonical and older than every other non-canonical slot, no relocation needed
+            const std::size_t d_used = donor.total_used_bytes();
+            if (d_used == 0) continue;
+            for (std::size_t s = 0; s < kMaxSlots; ++s) {
+                const int si = static_cast<int>(s);
+                if (si == di || si == avoid_idx || si == avoid_idx2) continue;
+                auto & sv = slots_[s];
+                if (!sv.valid) continue;
+                // Only relocate out of donor if sv itself cannot directly hold need_cap
+                if (sv.state_buf.capacity() >= need_cap) continue;
+                const std::size_t sv_cap = std::max(sv.state_buf.capacity(), sv.state_buf.large_floor());
+                if (d_used > sv_cap) continue;
+                if (sv.canonical_32 && !allow_evict_canonical) continue;
+                const bool sv_better =
+                    (!sv.canonical_32 && donor.canonical_32) ||
+                    (sv.canonical_32 == donor.canonical_32 && sv.last_used < donor.last_used);
+                if (!sv_better) continue;
+                if (best_sv < 0 ||
+                    (!sv.canonical_32 && slots_[std::size_t(best_sv)].canonical_32) ||
+                    (sv.canonical_32 == slots_[std::size_t(best_sv)].canonical_32 &&
+                     sv.last_used < slots_[std::size_t(best_sv)].last_used)) {
+                    best_sv = si;
+                    best_donor = di;
+                }
+            }
+        }
+        if (best_sv >= 0 && best_donor >= 0) {
+            // Only relocate if there isn't already a direct fitting victim that is even better than best_sv
+            bool has_better_direct = false;
+            for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                const int ii = static_cast<int>(i);
+                if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap ||
+                    ii == avoid_idx || ii == avoid_idx2) continue;
+                if (slots_[i].canonical_32 && !allow_evict_canonical) continue;
+                const auto & bsv = slots_[std::size_t(best_sv)];
+                if ((!slots_[i].canonical_32 && bsv.canonical_32) ||
+                    (slots_[i].canonical_32 == bsv.canonical_32 && slots_[i].last_used <= bsv.last_used)) {
+                    has_better_direct = true;
+                    break;
+                }
+            }
+            if (!has_better_direct) {
+                auto & small_vic = slots_[std::size_t(best_sv)];
+                if (ssd_spill_on_evict_ && small_vic.valid && !small_vic.ssd_persisted) {
+                    (void)save_slot_to_ssd(small_vic);
+                }
+                if (best_sv == active_full_idx_) active_full_idx_ = -1;
+                if (best_sv == active_turn_idx_) active_turn_idx_ = -1;
+                small_vic.invalidate();
+                if (relocate_slot_contents(slots_[std::size_t(best_donor)], small_vic)) {
+                    if (active_full_idx_ == best_donor) active_full_idx_ = best_sv;
+                    if (active_turn_idx_ == best_donor) active_turn_idx_ = best_sv;
+                    if (capture_into_slot(engine, slots_[std::size_t(best_donor)], tok_ptr, pos_len, save_logits, kind, canonical_32)) {
+                        return best_donor;
+                    }
+                }
             }
         }
 
         int victim_idx = -1;
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
             const int ii = static_cast<int>(i);
-            if (!slots_[i].valid || ii == avoid_idx || ii == avoid_idx2 || slots_[i].canonical_32) continue;
+            if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap ||
+                ii == avoid_idx || ii == avoid_idx2 || slots_[i].canonical_32) continue;
             if (victim_idx < 0 || slots_[i].last_used < slots_[std::size_t(victim_idx)].last_used) {
                 victim_idx = ii;
             }
@@ -952,7 +1105,8 @@ struct PrefixCacheHelper {
         if (victim_idx < 0 && allow_evict_canonical) {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
                 const int ii = static_cast<int>(i);
-                if (!slots_[i].valid || ii == avoid_idx || ii == avoid_idx2) continue;
+                if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap ||
+                    ii == avoid_idx || ii == avoid_idx2) continue;
                 if (victim_idx < 0 || slots_[i].last_used < slots_[std::size_t(victim_idx)].last_used) {
                     victim_idx = ii;
                 }
@@ -960,7 +1114,7 @@ struct PrefixCacheHelper {
         }
         if (victim_idx < 0 && allow_evict_canonical) {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
-                if (!slots_[i].valid) continue;
+                if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap) continue;
                 if (victim_idx < 0 || slots_[i].last_used < slots_[std::size_t(victim_idx)].last_used) {
                     victim_idx = static_cast<int>(i);
                 }
@@ -1058,7 +1212,7 @@ struct PrefixCacheHelper {
             if (exact_cand) {
                 const std::size_t vocab_n = std::size_t(llama_vocab_n_tokens(engine.vocabulary_));
                 if (exact_cand->logits_count == vocab_n && restore_slot(engine, *exact_cand)) {
-                    const float * saved_lg = reinterpret_cast<const float *>(exact_cand->logits_buf.data());
+                    const float * saved_lg = reinterpret_cast<const float *>(exact_cand->logits_data());
                     engine.restored_logits_.assign(saved_lg, saved_lg + vocab_n);
                     engine.restored_logits_active_ = true;
                     engine.position_ = llama_pos(prompt_len);

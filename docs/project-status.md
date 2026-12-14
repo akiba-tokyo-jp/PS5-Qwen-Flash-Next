@@ -21,8 +21,8 @@ selected after distinct comparisons/refinements. See [performance](performance.m
 | Activations and KV/recurrent state | Floating point; original F32 input policy |
 | Routing | Six decode experts, cache-aware ranking in the latest observed requests |
 | Active expert-cache slots | 3,968 (`+256` slots / `+384 MiB` across the 3 Direct-RAM banks, each `<= 1.987 GiB < 2.00 GiB`; retained across requests + persisted in `"QWMOER01"` `moe-residency.bin` and LBA-sorted `QD=8` zero-copy `preadv` pre-warmed `3,731 / 3,968` slots in `~1.87 s` at startup) |
-| Sequence / prefix state cache | Self-sizing (4 active slots under `n_batch = 256, n_ubatch = 128`, up to 6 slots) PS5 Direct-memory `ModelCheckpoint` cache (strict 1 GiB OS Direct reserve floor, `1,038.9 MiB` free Direct memory and `419.0 MiB` free Flexible memory after 17 requests, 16 MiB large-snapshot granularity, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`canon_chunk = 128`, `100 ms` `on_server_idle` background persistence) |
-| Steady-state serving path | `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (25 SPIR-V-validated Wave64 shaders including 3 fused GDN Wave64 compute pipelines `ps5_gdn_inplace.comp`, `ps5_gdn_gates.comp`, and `ps5_rms_norm_gated128.comp` + Wave64 `Q4_0`/`Q2_0`/`Q2_K`/`F32`/`Q8_0` matvecs + layer-major `n_batch = 256, n_ubatch = 128` multi-chunk prefill with zero-node canonical-32 attention/matmul slicing and zero-intermediate-LM-head skip + single-submit async decode overlap + 64 MiB direct UMA non-temporal read + zero runtime FLOP splits + idle `slot_map` sync elision + startup-prewarmed `16,384`-set dual-partition persistent `VkDescriptorSet` cache + 3,968-slot Direct-RAM MoE SLRU pool, built on `a2_a3_persistent_desc_spinkick_moe3968`) |
+| Sequence / prefix state cache | Fixed zero-fragmentation 4-tier (`{166, 140, 132, 124} MiB = 562.0 MiB`, `-150.0 MiB` vs uniform 176 MiB floors) PS5 Direct-memory `ModelCheckpoint` cache under `n_batch = 256, n_ubatch = 256` (inline 0.95 MiB vocabulary logits inside `state_buf`, smallest-fitting tier selection, canonical-preserving donor-to-smaller-victim relocation, strict 1 GiB OS Direct reserve floor with `1,026.125 MiB` free Direct memory and `419.0 MiB` free Flexible memory after 17 requests, canonical 32-token & `kpool`-aligned turn-end snapshots) backed by a 12-slot FNV-1a-verified `"QWPXSSD1"` NVMe SSD persistent/tiered prefix store (`canon_chunk = 256`, `100 ms` `on_server_idle` background persistence, `84.7 ms` `R3_long` and `102.7 ms` 761-token `LP2` exact SSD restores) |
+| Steady-state serving path | `qw1_qw3_ub256_wave64_gdn_conv_l2` (30 SPIR-V-validated Wave64 pipelines: 25 provider shaders + 5 fused GDN Wave64 compute pipelines `ps5_gdn_conv_silu_l2_dec1.comp`, `ps5_gdn_conv_silu_l2.comp`, `ps5_gdn_inplace.comp`, `ps5_gdn_gates.comp`, and `ps5_rms_norm_gated128.comp` + Wave64 `Q4_0`/`Q2_0`/`Q2_K`/`F32`/`Q8_0` matvecs + layer-major `n_batch = 256, n_ubatch = 256` multi-chunk prefill with zero-node canonical-32 attention/matmul slicing and zero-intermediate-LM-head skip + zero-fragmentation 4-tier `562 MiB` Direct-RAM prefix cache with inline logits and donor relocation + single-submit async decode overlap + 64 MiB direct UMA non-temporal read + zero runtime FLOP splits + idle `slot_map` sync elision + startup-prewarmed `16,384`-set dual-partition persistent `VkDescriptorSet` cache + 3,968-slot Direct-RAM MoE SLRU pool, built on `f1_f2_f4_wave64_fusion_ub128_async_uma64m`) |
 | Demanded source scratch | Existing bounded 8 MiB (reused as fallback leases; zero-copy `preadv` adds 0 Direct bytes and 0 extra FDs) |
 | Engine | Pinned llama.cpp `0a1ef309…` with application patches |
 | Driver | `9c4bcc0e…`, selected `cumulative-compute-gl2-cache-fastwait` |
@@ -93,23 +93,35 @@ zero-intermediate-LM-head skip (`F2`, cutting MoE routing/SSD barrier transition
 4x on long prompts while preserving 0-ULP canonical-32 precision), and
 single-submit async decode overlap + 64 MiB UMA direct non-temporal read + zero
 runtime FLOP splits + idle `slot_map` sync elision + `16,384` persistent
-`VkDescriptorSet`s (`F4`, merged as `f1_f2_f4_wave64_fusion_ub128_async_uma64m`)
+`VkDescriptorSet`s (`F4`, merged as `f1_f2_f4_wave64_fusion_ub128_async_uma64m`),
+and subsequently layer-major `n_batch = 256, n_ubatch = 256` prefill paired with
+a fixed zero-fragmentation 4-tier `{166, 140, 132, 124} MiB = 562.0 MiB`
+Direct-RAM `PrefixCacheHelper` pool with inline `state_buf` logits and
+canonical-preserving donor relocation (`QW1`) plus two 0-ULP Wave64 128-thread
+fused Gated DeltaNet `conv + SiLU + dual-(Q, K)-L2-norm` compute pipelines
+(`ps5_gdn_conv_silu_l2_dec1.comp` and `ps5_gdn_conv_silu_l2.comp`, `QW3`, 30
+total PS5 Wave64 SPIR-V pipelines, merged as
+`qw1_qw3_ub256_wave64_gdn_conv_l2`)
 were adopted after demonstrating post-restart cold-RAM exact-prefix recovery in
-**84.6-88.2 ms vs 9,915.9-10,209.9 ms (~115-120x faster)**, cold-SSD-prefix
-`R0_cold` prefill reduction (**4,073.6 -> 2,683.9-2,698.0 ms**, **-34.1%**, startup
+**84.7 ms (`R3_long`) and 102.7 ms (`LP2` 761-tok, `214.8x` faster than
+22,055.3 ms)**, cold-SSD-prefix
+`R0_cold` prefill reduction (**4,073.6 -> 2,655.1 ms**, **-34.8%**, startup
 pre-warm **3,728-3,731 / 3,968 slots = 5.47 GiB in ~1.83 s** with
 `fallback_bundles = 0`), 246-token `R3_long_retained` prefill reduction
-(**9,537.7 -> 8,300.0-8,339.2 ms**, **-12.6% to -13.0%**), 761-token `LP2` prefill
-acceleration (**27,308.4 -> 21,877.0-21,903.9 ms / 34.74-34.79 tok/s**, **+24.6% to
-+24.8%**), Cohort B cold-SSD follow-up prefill reduction (**16,375.0 ->
-14,454.0-14,460.3 ms**, **-11.7%**; steady-state warm-SSD **6,121.1 ms**), and
-**34.428-34.664 / 32.578-33.035 tok/s** Direct-RAM exact-prefix decode (`R2` / `R4`,
-**39.861 / 38.891 tok/s** 0-miss warm, single-turn mean **22.537-22.617 tok/s**,
-warm/exact mean **28.146-28.335 tok/s**, multi-turn mean **18.472-18.568 tok/s**,
-suite total **95,061.6-95,101.9 ms** cold SSD prefix [**`-9,848.3 to -9,888.7 ms /
--9.38% to -9.42%`** vs `a2_a3`] / **81,911.1 ms** steady-state warm SSD prefix
-[**`-5,052.9 ms / -5.81%`** vs `a2_a3`])
-with **17/17** exact greedy token parity, `137 / 137` warm RADV shader hits (`0`
+(**9,537.7 -> 7,340.3 ms**, **-23.0%**), 761-token `LP2` prefill
+acceleration (**27,308.4 -> 18,998.8-19,118.4 ms / 39.80-40.06 tok/s**, **+42.9% to
++43.7%**, with NVMe SSD expert upload reduced **47,339.5 -> 29,059.6 MB [-38.6%]**),
+Cohort B cold-SSD follow-up prefill reduction (**16,375.0 -> 13,620.8 ms**,
+**-16.8%**; steady-state warm-SSD **4,917.9 ms**, **-23.9%** vs `a2_a3`), and
+**34.842 / 33.291 tok/s** Direct-RAM exact-prefix decode (`R2` / `R4`,
+**41.148-41.367 / 38.700-38.864 tok/s** 0-miss warm, single-turn mean
+**22.860 tok/s** cold SSD / **23.581 tok/s** warm SSD, warm/exact mean
+**28.612 tok/s** cold SSD / **30.428 tok/s** warm SSD, multi-turn mean
+**18.610 tok/s** cold SSD / **19.336 tok/s** warm SSD, suite total **90,121.0 ms**
+cold SSD prefix [**`-4,980.9 ms / -5.24%`** vs `f1_f2_f4` and **`-14,829.2 ms /
+-14.13%`** vs `a2_a3`] / **53,602.9 ms** steady-state 12-slot warm SSD prefix
+[**`-28,308.2 ms / -34.56%`** vs `f1_f2_f4` `81,911.1 ms`])
+with **17/17** exact greedy token parity, `135 / 135` warm RADV shader hits (`0`
 misses), `0` runtime `vk_flop_splits`, and clean in-place restart stability.
 Six Short-Tile shader and Strata `ST3` cache-wait variants, decode hot-expert
 freezing during long prefill (`1b_decode_expert_freeze`), a zero-allocation
@@ -163,12 +175,21 @@ partitioning (`f3_flex_compact_6bank_moe4096`, `+7,107.0 ms` vs `F2` from split
 SLRU pools and `4 -> 3` Direct RAM prefix slots), 3-way sub-bundle `preadv`
 splitting + 7-worker `PAUSE` spin-wait (`f5_subbundle_qd_spinkick_io`, `+1,199.2 ms`
 vs `F4` from single-FD FreeBSD vnode lock contention and 7-core Zen 2 CPU/L3 spin
-contention), and width-2 self-speculative decode with slot-1 GDN recurrent
+contention), width-2 self-speculative decode with slot-1 GDN recurrent
 snapshot + n-gram drafter (`f6_selfspec_w2_ngram`, `44.16-45.26 tok/s` on 0-miss
 `R2`/`R4` but `2/8` smoke parity from `N=2` vs `N=1` unfused `MUL_MAT_ID_MUL` /
 `gallocr` 1-2 ULP drift and `+126.9 ms` `LP1_warm_1` regression even at `100%`
 acceptance because `ggml_vk_mul_mat_vec_id` loops `expert_i1 = 0..1` without
-sharing MoE GDDR6 bandwidth)
+sharing MoE GDDR6 bandwidth), `ME`-engine `PKT3_ACQUIRE_MEM` compute barriers
+(`drv1_me_acquire_compute_barriers`, `+0.15%` neutral after `D3B2`), compute
+command-buffer dynamic state / SH-register / CS-chunk reductions
+(`drv2_compute_cmdbuf_state_reduction`, `-0.02%` neutral under async
+`DecodeAsyncGuard`), warm-gated multi-layer `PKT3_COND_EXEC` GPU `slot_map`
+chaining (`qw2_adaptive_multilayer_warm_decode`, multi-submit completion sync
+skip / single-submit loss of async decode overlap), and `8 x 69` per-worker
+`O_DIRECT` descriptors + atomic spin-wake + explicit LBA sorting
+(`qw4_per_worker_fds_lba_sorted_preadv`, `+0.01%` neutral; `selected` already
+LBA-ordered)
 were benchmarked on live HTTP workloads and
 excluded because none added consistent net speedup with 17/17 exact greedy
 parity and uncompromised multi-turn generation quality. See

@@ -26,7 +26,7 @@ import resident_upload_copy
 from shader_storage import elf_objects
 
 DEFAULT_PROFILE_CACHE_ID = "cumulative-compute-gl2-cache-fastwait-d60e61b0912be4415c6a2574"
-DEFAULT_ARM = "f1_f2_f4_wave64_fusion_ub128_async_uma64m"
+DEFAULT_ARM = "qw1_qw3_ub256_wave64_gdn_conv_l2"
 
 IMPORT_STUBS = (
     "libSceAgc.so",
@@ -84,6 +84,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_vk_desc_cache_stats(std::uint64_t * out4) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_vk_prewarm_persistent_descriptors() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_gdn_fused_stats(std::uint64_t * out3) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_gdn_conv_l2_stats(std::uint64_t * out2) noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -228,7 +229,7 @@ def transform_candidate_entry(
     ])
     new_ctx = "\n".join([
         "        std::uint32_t configured_n_ctx = qwen_app::first_context_tokens;",
-        "        std::uint32_t configured_prefill_tokens = 128u;",
+        "        std::uint32_t configured_prefill_tokens = 256u;",
         "        std::uint32_t target_moe_slots = 3968u;",
         "        try {",
         '            std::ifstream app_cfg(cfg_arg);',
@@ -1003,7 +1004,7 @@ def build_ps5_gdn_fused_spv_header(
     out_dir: Path,
     env: dict[str, str],
 ) -> Path:
-    """Compile and SPIR-V-validate the 3 fused PS5 gfx1013 Wave64 GDN compute shaders into qwen_gdn_fused_spv.h."""
+    """Compile and SPIR-V-validate the 5 fused PS5 gfx1013 Wave64 GDN compute shaders into qwen_gdn_fused_spv.h."""
     glslc = workspace / "toolchain/shaderc-clang64/clang64/bin/glslc.exe"
     spirv_val = workspace / "toolchain/msys-clang64/clang64/bin/spirv-val.exe"
     spv_dir = out_dir / "ps5_gdn_shaders"
@@ -1013,6 +1014,8 @@ def build_ps5_gdn_fused_spv_header(
         ("qwen_ps5_gdn_gates_spv", "ps5_gdn_gates.comp"),
         ("qwen_ps5_gdn_inplace_spv", "ps5_gdn_inplace.comp"),
         ("qwen_ps5_rms_norm_gated128_spv", "ps5_rms_norm_gated128.comp"),
+        ("qwen_ps5_gdn_conv_silu_l2_spv", "ps5_gdn_conv_silu_l2.comp"),
+        ("qwen_ps5_gdn_conv_silu_l2_dec1_spv", "ps5_gdn_conv_silu_l2_dec1.comp"),
     )
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname in fused_kernels:
@@ -2625,7 +2628,127 @@ def transform_model_graph_wave64_gdn_fusion(post_trunk_text: str) -> str:
         "        output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);",
         "    }",
     ])
-    return _require_replace(out, old_gdn_call, new_gdn_call, "wave64_gdn_inplace_state_update")
+    out = _require_replace(out, old_gdn_call, new_gdn_call, "wave64_gdn_inplace_state_update")
+
+    old_conv_l2 = "\n".join([
+        "    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,",
+        "            conv_kernel_size - 1, conv_channels, il);",
+        "",
+        "    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);",
+        "    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);",
+        '    cb(state, "state_predelta", il);',
+        "",
+        "    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);",
+        '    cb(conv_output_proper, "conv_output_raw", il);',
+        "",
+        "    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);",
+        '    cb(conv_output_silu, "conv_output_silu", il);',
+        "",
+        "    ggml_tensor * conv_qkv_mix = conv_output_silu;",
+        "",
+        "    int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);",
+        "",
+        "    // Extract the convolved Q, K, V from conv_output",
+        "    ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,",
+        "            ggml_row_size(conv_qkv_mix->type, head_k_dim),",
+        "            nb1_qkv,",
+        "            nb1_qkv * n_seq_tokens,",
+        "            0);",
+        "",
+        "    ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,",
+        "            ggml_row_size(conv_qkv_mix->type, head_k_dim),",
+        "            nb1_qkv,",
+        "            nb1_qkv * n_seq_tokens,",
+        "            head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));",
+        "",
+        "    ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,",
+        "            ggml_row_size(conv_qkv_mix->type, head_v_dim),",
+        "            nb1_qkv,",
+        "            nb1_qkv * n_seq_tokens,",
+        "            ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));",
+        "",
+        '    cb(q_conv, "q_conv", il);',
+        '    cb(k_conv, "k_conv", il);',
+        '    cb(v_conv, "v_conv", il);',
+        "",
+        "",
+        "    const float eps_norm = hparams.f_norm_rms_eps;",
+        "",
+        "    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);",
+        "    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);",
+    ])
+    new_conv_l2 = "\n".join([
+        "    const float eps_norm = hparams.f_norm_rms_eps;",
+        "    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);",
+        "    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);",
+        '    cb(state, "state_predelta", il);',
+        "",
+        "    const bool can_fuse_conv_l2 = (conv_kernel_size == 4 && head_k_dim == 128 && head_v_dim == 128 &&",
+        "        (conv_channels % 128) == 0 && conv_states_all->type == GGML_TYPE_F32 &&",
+        "        qkv_mixed->type == GGML_TYPE_F32 && conv_kernel->type == GGML_TYPE_F32 &&",
+        "        qkv_mixed->nb[0] == sizeof(float) && conv_kernel->nb[0] == sizeof(float));",
+        "    ggml_tensor * conv_qkv_mix = nullptr;",
+        "    bool fused_l2_done = false;",
+        "    if (can_fuse_conv_l2 && n_seq_tokens == 1 && n_seqs == 1 && cparams.n_rs_seq == 0) {",
+        "        const int64_t state_cols = conv_kernel_size - 1;",
+        "        const int64_t row_total  = state_cols * conv_channels;",
+        "        GGML_ASSERT(row_total == conv_states_all->ne[0]);",
+        "        auto it_cs = rs_rows.find(conv_states_all);",
+        "        if (it_cs == rs_rows.end()) {",
+        "            it_cs = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, 1)).first;",
+        "        }",
+        "        ggml_tensor * cs_in = it_cs->second;",
+        "        const auto kv_head_cs = mctx_cur->get_head();",
+        "        const size_t cs_row_bytes = ggml_row_size(conv_states_all->type, row_total);",
+        "        ggml_tensor * cs_out = ggml_view_2d(ctx0, conv_states_all, row_total, 1,",
+        "                conv_states_all->nb[1], kv_head_cs * cs_row_bytes);",
+        "        conv_qkv_mix = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, conv_channels, 1, 1);",
+        "        conv_qkv_mix->op = GGML_OP_UPSCALE;",
+        "        conv_qkv_mix->op_params[0] = static_cast<int32_t>(2 * num_k_heads);",
+        "        std::memcpy(&conv_qkv_mix->op_params[1], &eps_norm, sizeof(float));",
+        "        conv_qkv_mix->src[0] = cs_in;",
+        "        conv_qkv_mix->src[1] = qkv_mixed;",
+        "        conv_qkv_mix->src[2] = conv_kernel;",
+        "        conv_qkv_mix->src[3] = cs_out;",
+        '        ggml_format_name(conv_qkv_mix, "qwen_gdn_cs1_%d", il);',
+        "        fused_l2_done = true;",
+        "    } else if (can_fuse_conv_l2) {",
+        "        ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,",
+        "                conv_kernel_size - 1, conv_channels, il);",
+        "        if (conv_input->type == GGML_TYPE_F32 && conv_input->nb[0] == sizeof(float)) {",
+        "            conv_qkv_mix = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, n_seqs);",
+        "            conv_qkv_mix->op = GGML_OP_UPSCALE;",
+        "            conv_qkv_mix->op_params[0] = static_cast<int32_t>(2 * num_k_heads);",
+        "            std::memcpy(&conv_qkv_mix->op_params[1], &eps_norm, sizeof(float));",
+        "            conv_qkv_mix->src[0] = conv_input;",
+        "            conv_qkv_mix->src[1] = conv_kernel;",
+        '            ggml_format_name(conv_qkv_mix, "qwen_gdn_csl_%d", il);',
+        "            fused_l2_done = true;",
+        "        } else {",
+        "            conv_qkv_mix = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_input, conv_kernel));",
+        "        }",
+        "    } else {",
+        "        ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,",
+        "                conv_kernel_size - 1, conv_channels, il);",
+        "        conv_qkv_mix = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_input, conv_kernel));",
+        "    }",
+        "",
+        "    int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);",
+        "    ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,",
+        "            ggml_row_size(conv_qkv_mix->type, head_k_dim), nb1_qkv, nb1_qkv * n_seq_tokens, 0);",
+        "    ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,",
+        "            ggml_row_size(conv_qkv_mix->type, head_k_dim), nb1_qkv, nb1_qkv * n_seq_tokens,",
+        "            head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));",
+        "    ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,",
+        "            ggml_row_size(conv_qkv_mix->type, head_v_dim), nb1_qkv, nb1_qkv * n_seq_tokens,",
+        "            ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));",
+        "    if (!fused_l2_done) {",
+        "        q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);",
+        "        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);",
+        "    }",
+    ])
+    out = _require_replace(out, old_conv_l2, new_conv_l2, "wave64_fuse_gdn_conv_silu_dual_l2")
+    return out
 
 
 def transform_model_graph_skip_zero_output_head(post_trunk_text: str) -> str:

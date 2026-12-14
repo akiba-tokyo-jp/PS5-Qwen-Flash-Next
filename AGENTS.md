@@ -17,7 +17,7 @@ standalone headless **OpenAI-compatible HTTP/SSE server**
 `tools/build_openai_api_server.py`) targeting dedicated
 PS5 Title `PPSA99191` (`PS5 Qwen Flash Next`, fixed model `qwen3.8-flash-next`,
 `n_ctx = 2048`) under default runtime arm
-**`f1_f2_f4_wave64_fusion_ub128_async_uma64m`**.
+**`qw1_qw3_ub256_wave64_gdn_conv_l2`**.
 
 Complete optimization history, stage-by-stage comparisons, and excluded
 candidates live in [performance and validation](docs/performance.md) and
