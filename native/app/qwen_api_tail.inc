@@ -69,7 +69,8 @@
             qwen_app_reset_resident_expert_cache(&reset_st);
             qwen_app_route_begin(14);
             engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
-            qwen_app::PrefixCacheHelper::set_engine_prefill_tokens(*engine, configured_prefill_tokens);
+            qwen_app::PrefixCacheHelper::set_engine_prefill_tokens(
+                *engine, std::max<std::uint32_t>(configured_prefill_tokens, 256u));
             // Omit per-token stage observer and coalesce driver idle/epoch-retire/journal-fsync boundaries
             // to once per HTTP request while preserving immediate fault retention on any inference exception.
             constexpr auto noop_gpu_boundary = +[]() noexcept {};
@@ -81,6 +82,7 @@
             if (qwen_vk_prewarm_persistent_descriptors) {
                 qwen_vk_prewarm_persistent_descriptors();
             }
+            qwen_api_opt::enable_single_submit_decode_tail();
             qwen_native_driver_complete();
             qwen_app::configure_native_six_bank_refill(false);
             engine_initialized = true;
@@ -124,9 +126,21 @@
                 {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
                 {"available_flexible_bytes", qwen_api_opt::query_available_flexible_bytes()}
             };
+            {
+                std::uint64_t gdnc[3]{};
+                if (qwen_gdn_fused_stats) {
+                    qwen_gdn_fused_stats(gdnc);
+                }
+                ex["gdn_wave64_fusion"] = {
+                    {"gdn_gates_dispatches", gdnc[0]},
+                    {"gdn_inplace_dispatches", gdnc[1]},
+                    {"rms_norm_gated128_dispatches", gdnc[2]}
+                };
+            }
             ex["vk_prefill_pipeline"] = {
                 {"bound", qwen_app::g_vk_serialize_submissions_ptr.load(std::memory_order_relaxed) != nullptr},
-                {"pipelined_batches", qwen_app::g_vk_prefill_pipelined_batches.load(std::memory_order_relaxed)}
+                {"pipelined_batches", qwen_app::g_vk_prefill_pipelined_batches.load(std::memory_order_relaxed)},
+                {"decode_async_overlap", true}
             };
             {
                 std::uint64_t dc_en = 0, dc_hits = 0, dc_misses = 0, dc_pq = 0, dc_pd = 0;
@@ -153,9 +167,9 @@
                 };
             }
             {
-                std::uint64_t ps5_sh[18]{};
+                std::uint64_t ps5_sh[25]{};
                 if (qwen_ps5_shader_counts) {
-                    qwen_ps5_shader_counts(ps5_sh, 18);
+                    qwen_ps5_shader_counts(ps5_sh, 25);
                 }
                 std::uint64_t ps5_sh_total = 0;
                 for (auto v : ps5_sh) ps5_sh_total += v;
@@ -167,6 +181,13 @@
                     {"rms_norm_mul_add_f32", ps5_sh[15]},
                     {"l2_norm_f32", ps5_sh[16]},
                     {"sum_rows_f32", ps5_sh[17]},
+                    {"mul_mat_vec_q8_0_f32_f32_subgroup", ps5_sh[18]},
+                    {"mul_mat_vec_q4_0_f32_f32_subgroup_no_shmem", ps5_sh[19]},
+                    {"mul_mat_vec_q4_0_f32_f32_subgroup", ps5_sh[20]},
+                    {"mul_mat_vec_id_q2_0_f32_f32_subgroup_no_shmem", ps5_sh[21]},
+                    {"mul_mat_vec_id_q2_k_f32_f32_subgroup_no_shmem", ps5_sh[22]},
+                    {"mul_mat_vec_f32_f32_f32_subgroup_no_shmem", ps5_sh[23]},
+                    {"mul_mat_vec_f32_f32_f32_subgroup", ps5_sh[24]},
                     {"total_preparations", ps5_sh_total}
                 };
             }
@@ -304,7 +325,8 @@
                 qwen_app_reset_resident_expert_cache(&reset_st);
                 qwen_app_route_begin(14);
                 engine = std::make_unique<qwen_app::LlamaEngine>(model, context, prefill_tokens);
-                qwen_app::PrefixCacheHelper::set_engine_prefill_tokens(*engine, configured_prefill_tokens);
+                qwen_app::PrefixCacheHelper::set_engine_prefill_tokens(
+                    *engine, std::max<std::uint32_t>(configured_prefill_tokens, 256u));
                 constexpr auto noop_gpu_boundary = +[]() noexcept {};
                 engine->set_gpu_boundaries(noop_gpu_boundary, noop_gpu_boundary,
                                            qwen_native_driver_retain, nullptr);
@@ -363,37 +385,40 @@
             bool stopped_cancel = false;
             std::vector<llama_token> generated_ids;
             generated_ids.reserve(max_out);
-            for (std::uint32_t step = 0; step < max_out; ++step) {
-                if (job->cancelled.load() || job->disconnected.load()) {
-                    stopped_cancel = true;
-                    break;
-                }
-                if (qwen_reset_vk_serialized_flops_cap) {
-                    qwen_reset_vk_serialized_flops_cap();
-                }
-                const auto tok = engine->next();
-                qwen_app_protection_commit();
-                if (tok.end_of_generation) {
-                    stopped_eos = true;
-                    break;
-                }
-                generated_ids.push_back(tok.id);
-                ++job->metrics.generated_tokens;
-                if (!have_first_token) {
-                    t_first_token = qwen_app::ProfileClock::now();
-                    have_first_token = true;
-                    job->metrics.ttft_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
-                } else {
-                    job->metrics.decode_ms = double(qwen_app::profile_elapsed_ns(t_first_token)) / 1e6;
-                    if (job->metrics.decode_ms > 0.0) {
-                        job->metrics.decode_tokens_per_second =
-                            (1000.0 * double(job->metrics.generated_tokens - 1)) / job->metrics.decode_ms;
+            {
+                qwen_api_opt::DecodeAsyncGuard decode_async_guard;
+                for (std::uint32_t step = 0; step < max_out; ++step) {
+                    if (job->cancelled.load() || job->disconnected.load()) {
+                        stopped_cancel = true;
+                        break;
                     }
-                }
-                on_piece(tok.piece);
-                if (job->cancelled.load() || job->disconnected.load()) {
-                    stopped_cancel = true;
-                    break;
+                    if (qwen_reset_vk_serialized_flops_cap) {
+                        qwen_reset_vk_serialized_flops_cap();
+                    }
+                    const auto tok = engine->next();
+                    qwen_app_protection_commit();
+                    if (tok.end_of_generation) {
+                        stopped_eos = true;
+                        break;
+                    }
+                    generated_ids.push_back(tok.id);
+                    ++job->metrics.generated_tokens;
+                    if (!have_first_token) {
+                        t_first_token = qwen_app::ProfileClock::now();
+                        have_first_token = true;
+                        job->metrics.ttft_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
+                    } else {
+                        job->metrics.decode_ms = double(qwen_app::profile_elapsed_ns(t_first_token)) / 1e6;
+                        if (job->metrics.decode_ms > 0.0) {
+                            job->metrics.decode_tokens_per_second =
+                                (1000.0 * double(job->metrics.generated_tokens - 1)) / job->metrics.decode_ms;
+                        }
+                    }
+                    on_piece(tok.piece);
+                    if (job->cancelled.load() || job->disconnected.load()) {
+                        stopped_cancel = true;
+                        break;
+                    }
                 }
             }
             if (!stopped_cancel && !generated_ids.empty()) {

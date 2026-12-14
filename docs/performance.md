@@ -2,7 +2,7 @@
 
 The underlying model and driver baseline is **R1 + P1**, extended in the
 maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
-`qwen3.8-flash-next`, `n_ctx = 2048`) to **`a2_a3_persistent_desc_spinkick_moe3968`**
+`qwen3.8-flash-next`, `n_ctx = 2048`) to **`f1_f2_f4_wave64_fusion_ub128_async_uma64m`**
 (`1a_turn_end_multislot` + `2a_light_stage_sync` +
 `2b_all_hit_layer_fastpath` + `4c_request_scoped_gpu_boundary` +
 `r3b_prefill_pipelined_vk` + `n2b_qd8_zero_copy_gpu_direct_preadv` +
@@ -15,7 +15,8 @@ maintained headless OpenAI-compatible HTTP/SSE server (`PPSA99191`,
 `p3_p4b_ssd_prefix_and_hot_moe_prewarm` +
 `c2_c6_wave64_router_qsa_pairs_primary_preadv` +
 `g1_g4_inplace_rs_and_zero_copy_views` +
-`a2_a3_persistent_desc_spinkick_moe3968`). Results come from bounded native validation and
+`a2_a3_persistent_desc_spinkick_moe3968` +
+`f1_f2_f4_wave64_fusion_ub128_async_uma64m`). Results come from bounded native validation and
 17-case HTTP cohorts on one PS5, not general answer-quality, >2048-context or
 sustained-service qualification.
 
@@ -208,7 +209,17 @@ and PLE fusion) extensions:
 | `g6_wave64_gdn_kernel` (Wave64 GDN kernel, cold SSD prefix) | 17 / 17 | 20.724 / 25.667 tok/s | 17,144.2 ms / 17.142 tok/s | 27.01 tok/s / 50,268.7 MB | 16.724 / 18.614 tok/s | 110,074.2 ms | Rejected (neutral; GDN is 118 MiB state-bandwidth bound) |
 | `r10_neartie_logit_bias_and_commit_skip` (near-tie resident bias, cold SSD) | 17 / 17 | 20.674 / 25.611 tok/s | 17,129.7 ms / 17.242 tok/s | 26.93 tok/s / 50,270.2 MB | 16.680 / 18.625 tok/s | 109,989.9 ms | Excluded (`99.4–99.5%` hit rate leaves `<15` parity-safe swaps) |
 | `g1_g4_inplace_rs_and_zero_copy_views` (repo build, cold SSD prefix) | **17 / 17** | **21.537 / 26.845 tok/s** | **17,101.3 ms / 17.677 tok/s** | **26.98 tok/s** / 50,284.0 MB | **17.187 / 19.268 tok/s** | **108,722.1 ms** | **Adopted (Cold-SSD-prefix `-963.2 ms` vs C2-C6)** |
-| `g1_g4_inplace_rs_and_zero_copy_views` (repo build, steady-state 12-slot SSD) | **17 / 17** | **22.259–22.273 / 28.657 tok/s** | **3,663.6–3,671.1 ms / 17.950–18.036 tok/s** | **26.79–26.80 tok/s** / 50,665.0 MB | **17.125–17.154 / 18.948–18.958 tok/s** | **86,900.3–87,002.2 ms** | **Adopted (Stage G1+G4 default)** |
+| `g1_g4_inplace_rs_and_zero_copy_views` (repo build, steady-state 12-slot SSD) | **17 / 17** | **22.259–22.273 / 28.657 tok/s** | **3,663.6–3,671.1 ms / 17.950–18.036 tok/s** | **26.79–26.80 tok/s** / 50,665.0 MB | **17.125–17.154 / 18.948–18.958 tok/s** | **86,900.3–87,002.2 ms** | Adopted (Stage G1+G4) |
+| `a2_a3_persistent_desc_spinkick_moe3968` (repo build, cold SSD prefix) | **17 / 17** | **22.000 / 27.355 tok/s** | **16,375.0 ms / 18.477 tok/s** | **27.87 tok/s** / 47,339.5 MB | **17.581 / 19.513 tok/s** | **104,950.2 ms** | Adopted (Stage A2+A3 cold-SSD baseline) |
+| `a2_a3_persistent_desc_spinkick_moe3968` (repo build, warm SSD prefix) | **17 / 17** | **22.702 / 29.211 tok/s** | **6,459.5 ms / 18.680 tok/s** | **27.83 tok/s** / 47,534.6 MB | **17.588 / 19.280 tok/s** | **86,964.0 ms** | Extended in F1+F2+F4 |
+| `f1_wave64_mega_fusion` (mask `0x3fc`, cold SSD prefix, on `A2+A3`) | **17 / 17** | 22.862 / 27.245 tok/s | 16,424.9 ms / 18.897 tok/s | 27.99 tok/s / 47,359.5 MB | 17.918 / 19.972 tok/s | 103,419.5 ms | Extended in F2 (25 Wave64 shaders + 3 GDN fusions) |
+| `f2_layer_major_ub128_zero_lmhead` (cold SSD prefix, on `F1`) | **17 / 17** | 22.847 / 28.710 tok/s | **14,457.6 ms** / 18.457 tok/s | **34.85 tok/s** / 37,372.4 MB | 18.126 / 19.689 tok/s | 94,834.3 ms | Extended in F4 (`n_ubatch=128` canonical-32 slicing) |
+| `f3_flex_compact_6bank_moe4096` (cold SSD prefix, on `F1+F2`) | 17 / 17 | 23.046 / 28.964 tok/s | 21,286.6 ms / 18.717 tok/s | 34.60 tok/s / 37,679.6 MB | 18.337 / 19.858 tok/s | 101,941.3 ms | Rejected (24+24 SLRU split & `4->3` RAM prefix slots) |
+| `f4_two_gear_uma64m_zero_split` (`mode=2`, cold SSD prefix, on `F1+F2`) | **17 / 17** | 22.671 / 28.281 tok/s | 14,485.0 ms / 18.476 tok/s | 34.70 tok/s / 37,377.0 MB | 18.072 / 19.462 tok/s | 94,952.5 ms | Adopted in F1+F2+F4 (`94,666.7 ms` mode-2 screen) |
+| `f5_subbundle_qd_spinkick_io` (cold SSD prefix, on `F1+F2+F4`) | 17 / 17 | 22.395 / 28.052 tok/s | 14,500.4 ms / 18.166 tok/s | 34.77 tok/s / 37,374.0 MB | 17.705 / 19.177 tok/s | 95,865.9 ms | Rejected (single-FD vnode lock & 7-core spin contention) |
+| `f6_selfspec_w2_ngram` (width-2 self-speculative screen, on `F1+F2+F4`) | 2 / 8 (smoke) | — (`44.16–45.26` 0-miss) | — | — | — | — | Rejected (`N=2` 1–2 ULP drift & `+126.9 ms` `LP1_warm_1`) |
+| `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (repo build, cold SSD prefix) | **17 / 17** | **22.537–22.616 / 28.146–28.322 tok/s** | **14,454.0–14,460.3 ms / 18.490–18.568 tok/s** | **34.74–34.79 tok/s** / 37,366.3 MB | **17.826–17.946 / 19.334–19.485 tok/s** | **95,061.6–95,101.9 ms** | **Adopted (Cold-SSD-prefix `-9,848.3 to -9,888.7 ms`)** |
+| `f1_f2_f4_wave64_fusion_ub128_async_uma64m` (repo build, steady-state warm SSD) | **17 / 17** | **22.617 / 28.335 tok/s** | **6,121.1 ms / 18.472 tok/s** | **34.50 tok/s** / 37,736.5 MB | **18.040 / 19.417 tok/s** | **81,911.1 ms** | **Adopted (`main` default, `-5,052.9 ms` warm SSD)** |
 
 `1a_turn_end_multislot` expands the PS5 Direct-memory sequence cache to 6 slots
 (1 GiB Direct reserve floor, 168 MiB minimum / 16 MiB granularity for >64 MiB
@@ -683,6 +694,82 @@ cold / **29.211 tok/s** warm, `R2` **33.077–33.227 tok/s**, 0-miss warm
 `16,375.0 ms` cold-SSD follow-up prefill, and 761-token `LP2` prefill
 **27,308.4 ms / 27.87 tok/s** with `LP3`/`LP4` recovery **17.581–17.588 /
 19.280–19.513 tok/s**).
+
+Building cumulatively on `a2_a3_persistent_desc_spinkick_moe3968` (matched
+cold-SSD-prefix control **104,950.2 ms**, warm-SSD **86,964.0 ms**, `139 / 139`
+warm RADV shader hits), a 6-proposal lossless application-architecture redesign
+campaign (`F1`–`F6`) was benchmarked sequentially on live PS5 hardware and three
+0-ULP winners (`F1` + `F2` + `F4`) were integrated as
+**`f1_f2_f4_wave64_fusion_ub128_async_uma64m`** (default in
+`tools/build_openai_api_server.py`): (1) **`f1_wave64_mega_fusion`** (`0x3fc`
+bitmask, `native/app/ps5_gdn_inplace.comp`, `native/app/ps5_gdn_gates.comp`,
+`native/app/ps5_rms_norm_gated128.comp`, `native/app/ps5_q4_0_vec.comp`,
+`native/app/ps5_q2_0_vec.comp`, `native/app/ps5_q2_k_vec.comp`,
+`native/app/ps5_f32_vec.comp`, and `native/app/qwen_vk_fused_hooks.inc`,
+**17 / 17**, **103,419.5 ms**, **`-1,530.7 ms / -1.46%`**, Cohort A **22.862 tok/s**,
+Cohort B **18.897 tok/s**, `LP3`/`LP4` **17.918 / 19.972 tok/s**) replaces the
+multi-node `GATED_DELTA_NET + CPY` recurrent state update across all 36 Gated
+DeltaNet layers with in-place Wave64 `ps5_gdn_inplace.comp` (`-225 MiB`/token
+GDDR6 recurrent-state copy traffic and `-36` `CPY` dispatches/token), fuses the
+5-node GDN decay/beta gate chain into `ps5_gdn_gates.comp` and post-GDN
+`rms_norm(128) * silu(gate)` into 2-barrier `ps5_rms_norm_gated128.comp`, and
+expands the PS5 Wave64 shader provider from `18 -> 25` validated SPIR-V shaders
+with uniform-Wave64 `Q4_0`/`Q2_0`/`Q2_K`/`F32` vector matmuls (isolating and
+dropping bits `0x001` multi-token `shexp` join and `0x002` `ple_gn`/`ple_cv`
+`15/17` FP reassociation drift); (2) **`f2_layer_major_ub128_zero_lmhead`**
+(`native/app/qwen_vk_fused_hooks.inc`, `native/app/qwen_api_optim.h`,
+`native/app/qwen_api_tail.inc`, **17 / 17**, **94,834.3 ms**, **`-8,585.2 ms`** vs
+`F1` and **`-10,115.9 ms / -9.64%`** vs `main`) widens prefill execution from
+`n_ubatch = 32` to `n_batch = 256, n_ubatch = 128` (`canon_chunk = 128` in
+`"QWPXSSD1"`) so 48-layer MoE routing and NVMe `preadv` barrier transitions run
+4x less frequently on long prompts while link-time wrappers around
+`ggml_vk_mul_mat`, `ggml_vk_mul_mat_id`, and `ggml_vk_flash_attn` slice
+`N > 32` dispatches into exact 32-token canonical tiles in-place (`0` extra GGML
+graph nodes, invalidating `prealloc_y` cache state across slices and preserving
+heap `dst->data` when `dst->view_src == dst`) and `__wrap_llama_process` +
+`transform_model_graph_skip_zero_output_head` elide the 248,320-row LM-head
+projection and final norm on intermediate prefill chunks (`n_outputs == 0`),
+accelerating 761-token `LP2` prefill from **27,308.4 ms (27.87 tok/s, 47.34 GB
+SSD upload) -> 21,834.2–21,903.9 ms (34.74–34.85 tok/s, 37.37 GB SSD upload)**
+(**`-5.4 s / +24.8%`**), `R0_cold` prefill `3,049.9–3,089.6 -> 2,683.9–2,701.0 ms`,
+`R3_long_retained` prefill `9,537.7 -> 8,300.0–8,339.2 ms`, and Cohort B
+cold-SSD follow-up prefill `16,375.0 -> 14,454.0–14,460.3 ms`; and (3)
+**`f4_two_gear_uma64m_zero_split`** (`mode = 2`, **17 / 17**, **94,666.7–94,952.5 ms**
+trial / **95,061.6–95,101.9 ms** clean repo build cold SSD prefix and
+**81,911.1 ms** steady-state warm SSD prefix, **`-5,052.9 ms / -5.81%`** vs
+`a2_a3` warm SSD `86,964.0 ms`) enables single-submit async decode tail overlap
+(`enable_single_submit_decode_tail` + RAII `DecodeAsyncGuard` fence spin-poll),
+raises `ggml_app_transfer_limit` to `64 MiB` for direct AVX2 `VMOVNTDQA` UMA
+checkpoint reads (`fallback_staged_reads = 33` startup-only, `0` runtime
+checkpoint staging copies vs `1,023`), resets `last_total_flops = 0`
+unconditionally (`vk_flop_splits = 24` startup-only, `0` runtime FLOP splits vs
+`12,388`), skips `qwen_vk_backend_is_gpu_idle` sync on unchanged `SchedulerSlotMaps`
+(`-8,200` `vk_sync_calls`), and expands persistent `VkDescriptorSet` pre-warming
+from `8,192 -> 16,384` sets (`137 / 137` warm RADV shader hits, `0` misses),
+lifting `R2` / `R4` exact-prefix decode in the 17-request suite to
+**34.428–34.664 / 32.578–33.035 tok/s** and 0-miss warm exact decode to
+**39.861 / 38.891 tok/s** while retaining `1,038.9 MiB >= 1,024 MiB` free OS
+Direct memory and `419.0 MiB >= 264 MiB` free Flexible memory. Three remaining
+proposals in the 6-proposal campaign were hardware-tested and excluded: **`F3`**
+(`f3_flex_compact_6bank_moe4096`, **17 / 17**, **101,941.3 ms**, `+7,107.0 ms` vs
+`F2`) staged prefix slots in Flexible memory and partitioned MoE across two
+`24 + 24`-layer 3-bank pools (`4,096` slots), losing unified 48-layer SLRU
+capacity sharing and shrinking Direct-RAM prefix capacity from `4 -> 3` slots
+(`Cohort B` reuse `876 -> 652`, follow-up prefill `14,457.6 -> 21,286.6 ms`);
+**`F5`** (`f5_subbundle_qd_spinkick_io`, **17 / 17**, **95,865.9 ms**,
+`+1,199.2 ms` vs `F4`) split misses into 3 sub-bundle `preadv` requests across
+7 `PAUSE`-spinning workers, contending on single-FD FreeBSD vnode locks and Zen 2
+CPU/L3 cache bandwidth; and **`F6`** (`f6_selfspec_w2_ngram`, **2 / 8** smoke
+parity) implemented width-2 self-speculative decode with slot-1 GDN recurrent
+state snapshotting and an n-gram drafter, reaching **44.16–45.26 tok/s** on
+0-miss `R2`/`R4` when drafts hit, but exhibiting `1–2 ULP` `N = 2` vs `N = 1`
+graph-fusion drift (unfused `MUL_MAT_ID_MUL` and `build_hc_mix` `ggml_cont`
+`gallocr` buffer shifts) and regressing `LP1_warm_1` by **`+126.9 ms`**
+(`1,720.0 -> 1,846.9 ms`) even at `23 / 23 = 100%` draft acceptance (`0`
+rollbacks) because `ggml_vk_mul_mat_vec_id` iterates `expert_i1 = 0..1` without
+sharing MoE weight bandwidth across the 2 tokens (`0%` GDDR6 MoE bandwidth reuse
+whenever the two tokens route to distinct top-6/512 experts) while adding `+240`
+dispatches/pass and `+129.1 MiB` `n_rs_seq = 1` Direct VRAM.
 
 ## New results
 

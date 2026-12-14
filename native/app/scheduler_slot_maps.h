@@ -14,6 +14,7 @@
 
 #if defined(__ELF__)
 extern "C" __attribute__((weak)) void qwen_register_vk_backend_for_uma_read(ggml_backend_t) noexcept;
+extern "C" __attribute__((weak)) bool qwen_vk_backend_is_gpu_idle(ggml_backend_t) noexcept;
 inline void qwen_try_register_vk_backend_for_uma_read(ggml_backend_t backend) noexcept {
     if (qwen_register_vk_backend_for_uma_read) {
         qwen_register_vk_backend_for_uma_read(backend);
@@ -138,7 +139,13 @@ public:
         ++scheduler_slot_map_counts[0]; ++scheduler_slot_map_counts[9];
         const bool same = valid_[layer] && !std::memcmp(values, sent_[layer].data(), experts * sizeof(*values));
         if (!scheduler_slot_map_reuse.load(std::memory_order_relaxed) || !same) {
+#if defined(__ELF__)
+            if (!qwen_vk_backend_is_gpu_idle || !qwen_vk_backend_is_gpu_idle(backend_)) {
+                ggml_backend_synchronize(backend_);
+            }
+#else
             ggml_backend_synchronize(backend_);
+#endif
             ggml_backend_tensor_set(destination, values, 0, experts * sizeof(*values));
             std::memcpy(sent_[layer].data(), values, experts * sizeof(*values)); valid_[layer] = true;
             ++scheduler_slot_map_counts[1]; scheduler_slot_map_counts[4] += experts * sizeof(*values);
